@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+data/
+logs/
+local.settings.json
+.env
+*.db
+*.sqlite*
+artifacts/private/
+node_modules/
+.pytest_cache/
+test-results/
+playwright-report/
