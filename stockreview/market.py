@@ -56,6 +56,7 @@ def _iso(value):
 
 def _unavailable(symbol, now, error, *, source=SOURCE):
     return {"symbol": symbol, "name": None, "price": None, "prev_close": None,
+            "open_price": None, "high": None, "low": None,
             "change_pct": None, "volume": None, "amount": None,
             "market_time": None, "received_at": _iso(now), "source": source,
             "status": "unavailable", "error": error, "cached": False,
@@ -114,6 +115,25 @@ def parse_quote(symbol, fields, now=None):
                       change_pct=round((price / previous - 1) * 100, 4), volume=volume,
                       amount=amount, market_time=_iso(market_time), status=status,
                       error=None, warning=warning, age_seconds=max(0, int((now-market_time).total_seconds())))
+        # Optional daily snapshot fields must never invalidate the core quote.
+        optional = {}
+        for key, index in (("open_price", 5), ("high", 33), ("low", 34)):
+            try:
+                optional[key] = _number(fields[index], positive=True)
+            except (IndexError, ValueError, TypeError, OverflowError):
+                optional[key] = None
+        high, low = optional["high"], optional["low"]
+        if high is not None and low is not None and high < low:
+            high = low = None
+        if high is not None and high < price:
+            high = None
+        if low is not None and low > price:
+            low = None
+        opening = optional["open_price"]
+        if opening is not None and ((high is not None and opening > high)
+                                    or (low is not None and opening < low)):
+            opening = None
+        result.update(open_price=opening, high=high, low=low)
     except (ValueError, TypeError, OverflowError) as exc:
         result["error"] = str(exc)
     return result

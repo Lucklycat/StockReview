@@ -5,7 +5,7 @@
   const KEY = 'stockreview.advisor';
   const JOB_KEY = 'stockreview.advisor.job';
   const POLL_MS = 10000;
-  const verdicts = {avoid:['暂不参与','stop'],wait:['先观察','wait'],consider:['条件合适可考虑','ready'],hold:['检查持有逻辑','teal'],review:['需要复核','insufficient']};
+  const verdicts = {reduce:['考虑减仓/退出','amber'],avoid:['暂不参与','stop'],wait:['先观察','wait'],consider:['条件合适可考虑','ready'],hold:['检查持有逻辑','teal'],review:['需要复核','insufficient']};
   const stages = {queued:'任务已排队',pending:'等待开始',preparing:'正在整理本次复盘',retrieving:'正在查找历史依据',retrieving_evidence:'正在查找历史依据',market:'正在核对时点与行情',fetching_market:'正在核对时点与行情',model:'正在生成简短判断',running_codex:'本机 Codex 正在分析',generating:'正在生成简短判断',validating:'正在核对输出与引用',saving:'正在保存建议',completed:'建议已生成',failed:'本次生成未完成'};
   let ctx;
   let timer;
@@ -54,7 +54,7 @@
     const draft=state.draft;
     const reviewOptions=[{value:'',label:'粘贴或自己写一份'},...ctx.getReviews().map(r=>({value:r.id,label:ctx.reviewLabel(r)}))];
     const modeTabs=el('div',{class:'advisor-mode-tabs',role:'tablist','aria-label':'建议模式'},...[
-      ['review','复盘建议'],['buy','买入前问一下']
+      ['review','复盘建议'],['buy','买入前问一下'],['trade','卖出 / 持有']
     ].map(([mode,label])=>el('button',{type:'button',role:'tab',class:mode===draft.mode?'active':'','aria-selected':String(mode===draft.mode),onclick:()=>{update('mode',mode);draw();}},label)));
     const source=field('载入已有复盘',draft.review_id,async id=>{
       const selection=++reviewLoad;
@@ -62,11 +62,11 @@
       try{const review=await ctx.api(`/api/reviews/${encodeURIComponent(id)}`);if(selection!==reviewLoad)return;state.draft.review_id=review.id;state.draft.journal_text=review.journal_text||review.original_plan||'';persist();draw();}
       catch(error){ctx.toast(error.message,'error');}
     },{type:'select',options:reviewOptions});
-    const journal=field(draft.mode==='buy'?'相关复盘或原计划（可选）':'粘贴你的复盘',draft.journal_text,v=>update('journal_text',v),{type:'textarea',rows:draft.mode==='buy'?7:12,placeholder:draft.mode==='buy'?'可以补充原计划、已有持仓或盘面的变化。未知信息不用猜。':'直接贴今天的复盘。你看到了什么、计划怎么做、哪些地方仍犹豫，都可以写在这里。'});
-    const question=draft.mode==='buy'?field('现在想买什么，犹豫在哪里？',draft.question,v=>update('question',v),{type:'textarea',rows:3,placeholder:'写股票名称或代码、你看到的价格位置，以及此刻想问的问题。'}):null;
+    const journal=field(draft.mode!=='review'?'相关复盘或原计划（可选）':'粘贴你的复盘',draft.journal_text,v=>update('journal_text',v),{type:'textarea',rows:draft.mode!=='review'?7:12,placeholder:draft.mode!=='review'?'可以补充原计划、已有持仓或盘面的变化。未知信息不用猜。':'直接贴今天的复盘。你看到了什么、计划怎么做、哪些地方仍犹豫，都可以写在这里。'});
+    const question=draft.mode!=='review'?field(draft.mode==='trade'?'现在考虑减仓、退出，还是继续持有？':'现在想买什么，犹豫在哪里？',draft.question,v=>update('question',v),{type:'textarea',rows:3,placeholder:draft.mode==='trade'?'写持仓、原退出计划、当前变化和想问的问题。上涨或下跌本身不自动决定卖出。':'写股票名称或代码、你看到的价格位置，以及此刻想问的问题。'}):null;
     const replay=field('回看时间（北京时间，可选）',draft.as_of,v=>{update('as_of',v);updateTimeMode();},{type:'datetime-local',hint:'留空按本次点击时点核对'});
     const optional=el('details',{class:'advisor-options'},el('summary',{},'补充证券代码 / 同组比较（可选）'),el('div',{class:'form-grid'},field('关注的证券代码',draft.symbols,v=>update('symbols',v),{placeholder:'多个代码用逗号分隔'}),field('用于比较的证券代码',draft.comparison_symbols,v=>update('comparison_symbols',v),{placeholder:'仅填写本次想比较的标的'})),el('p',{class:'muted-text'},'只比较本次提供或已指定的同组候选。“相对更强”和“当前买点更好”会分开判断。'));
-    const generate=button(draft.mode==='buy'?'看看这笔买入':'生成简短建议',submit,'primary');generate.id='advisor-generate';
+    const generate=button(draft.mode==='buy'?'看看这笔买入':draft.mode==='trade'?'看看卖出与持有':'生成简短建议',submit,'primary');generate.id='advisor-generate';
     return el('section',{class:'card advisor-composer'},modeTabs,el('div',{class:'card-body'},source,state.reviewError?note(state.reviewError,'warning'):null,el('div',{id:'advisor-review-link',class:'advisor-linked'}),question?el('div',{class:'advisor-question'},question):null,journal,el('div',{class:'advisor-time-row'},replay,el('div',{id:'advisor-time-mode',class:'advisor-time-mode'})),optional,el('div',{class:'advisor-submit'},el('p',{class:'muted-text'},'给你几条重点判断；条件、原文和行情可展开查看。'),generate),el('div',{id:'advisor-engine-panel'},renderStatus())));
   }
   function updateReviewLink() {
@@ -96,7 +96,7 @@
   function updateInputChange() {
     const node=document.querySelector('#advisor-input-change');if(!node)return;
     const submitted=state.lastRequest;const draft=state.draft;
-    const changed=!state.fromHistory&&submitted&&(submitted.mode!==draft.mode||submitted.journal_text!==draft.journal_text.trim()||submitted.question!==(draft.mode==='buy'?draft.question.trim():'')||(submitted.review_id||'')!==(draft.review_id||'')||(submitted.as_of||'')!==(draft.as_of?`${draft.as_of}:00+08:00`:'')||JSON.stringify(submitted.symbols||[])!==JSON.stringify(symbols(draft.symbols))||JSON.stringify(submitted.comparison_symbols||[])!==JSON.stringify(symbols(draft.comparison_symbols)));
+    const changed=!state.fromHistory&&submitted&&(submitted.mode!==draft.mode||submitted.journal_text!==draft.journal_text.trim()||submitted.question!==(draft.mode!=='review'?draft.question.trim():'')||(submitted.review_id||'')!==(draft.review_id||'')||(submitted.as_of||'')!==(draft.as_of?`${draft.as_of}:00+08:00`:'')||JSON.stringify(submitted.symbols||[])!==JSON.stringify(symbols(draft.symbols))||JSON.stringify(submitted.comparison_symbols||[])!==JSON.stringify(symbols(draft.comparison_symbols)));
     node.hidden=!changed;
   }
   function evidenceNode(evidence) {
@@ -139,7 +139,7 @@
       el('summary',{},'本次判断的限制'),
       el('ul',{class:'advisor-limitations'},limitations.map(v=>el('li',{},compactText(v))))):null;
     return el('section',{class:'advisor-report'},
-      el('div',{class:'advisor-report-heading'},el('div',{},el('div',{class:'eyebrow'},'POINT-IN-TIME VIEW'),el('h2',{},report.title||'本次重点建议')),tag(report.mode==='buy'?'买入前核对':'复盘建议')),
+      el('div',{class:'advisor-report-heading'},el('div',{},el('div',{class:'eyebrow'},'POINT-IN-TIME VIEW'),el('h2',{},report.title||'本次重点建议')),tag(report.mode!=='review'?'交易建议':'复盘建议')),
       reportTime(report),
       el('p',{id:'advisor-input-change',class:'advisor-input-change',hidden:true},'上方输入已修改；这里仍是上次提交时的建议。重新生成才会采用新内容。'),
       report.summary?el('p',{class:'advisor-report-summary'},compactText(report.summary)):null,
@@ -157,7 +157,7 @@
   function historyPanel() {
     const {el,button,tag,empty,note}=ctx;
     const items=state.reports;
-    return el('section',{class:'card advisor-history'},el('div',{class:'card-head'},el('div',{},el('h2',{},'已保存的建议'),el('p',{},'回到当时的输入和判断，不把旧结论当实时。')),button('刷新',async()=>{await loadReports();draw();},'ghost',true)),el('div',{class:'card-body'},state.reportsError?note(state.reportsError,'warning'):null,items.length?el('div',{class:'advisor-history-list'},items.slice(0,8).map(report=>el('button',{type:'button','data-report-id':report.id,class:`advisor-history-item ${state.report?.id===report.id?'selected':''}`,onclick:()=>openReport(report.id)},el('span',{class:'advisor-history-title'},report.title||'已保存建议'),el('span',{class:'advisor-history-date'},time(report.as_of||report.created_at)),tag(report.mode==='buy'?'买入前':'复盘',report.market?.replay?'amber':'')))):empty('还没有建议记录','生成完成后会自动保存，稍后可以重新打开。'),items.length>8?ctx.field('打开更早的建议','',id=>{if(id)openReport(id);},{type:'select',options:[{value:'',label:`共 ${items.length} 份，选择一份查看`},...items.slice(8).map(r=>({value:r.id,label:`${time(r.as_of||r.created_at)} · ${r.title||'已保存建议'}`}))]}):null));
+    return el('section',{class:'card advisor-history'},el('div',{class:'card-head'},el('div',{},el('h2',{},'已保存的建议'),el('p',{},'回到当时的输入和判断，不把旧结论当实时。')),button('刷新',async()=>{await loadReports();draw();},'ghost',true)),el('div',{class:'card-body'},state.reportsError?note(state.reportsError,'warning'):null,items.length?el('div',{class:'advisor-history-list'},items.slice(0,8).map(report=>el('button',{type:'button','data-report-id':report.id,class:`advisor-history-item ${state.report?.id===report.id?'selected':''}`,onclick:()=>openReport(report.id)},el('span',{class:'advisor-history-title'},report.title||'已保存建议'),el('span',{class:'advisor-history-date'},time(report.as_of||report.created_at)),tag(report.mode!=='review'?'交易建议':'复盘',report.market?.replay?'amber':'')))):empty('还没有建议记录','生成完成后会自动保存，稍后可以重新打开。'),items.length>8?ctx.field('打开更早的建议','',id=>{if(id)openReport(id);},{type:'select',options:[{value:'',label:`共 ${items.length} 份，选择一份查看`},...items.slice(8).map(r=>({value:r.id,label:`${time(r.as_of||r.created_at)} · ${r.title||'已保存建议'}`}))]}):null));
   }
   function draw() {
     if(!isActive())return;
@@ -179,8 +179,8 @@
   function requestFromDraft() {
     const draft=state.draft;
     if(draft.mode==='review'&&!draft.journal_text.trim()&&!draft.review_id)throw new Error('先粘贴复盘，或载入一份已有复盘。');
-    if(draft.mode==='buy'&&!draft.question.trim())throw new Error('先写下想买的票和本次想问的问题。');
-    const payload={mode:draft.mode,journal_text:draft.journal_text.trim(),question:draft.mode==='buy'?draft.question.trim():''};
+    if(draft.mode!=='review'&&!draft.question.trim())throw new Error(draft.mode==='trade'?'先写下持仓变化与卖出或持有的问题。':'先写下想买的票和本次想问的问题。');
+    const payload={mode:draft.mode,journal_text:draft.journal_text.trim(),question:draft.mode!=='review'?draft.question.trim():''};
     if(draft.review_id)payload.review_id=draft.review_id;
     if(draft.as_of){const stamp=`${draft.as_of}:00+08:00`;if(Number.isNaN(new Date(stamp).getTime()))throw new Error('请填写有效的北京时间。');payload.as_of=stamp;}
     const mainSymbols=symbols(draft.symbols);const comparison=symbols(draft.comparison_symbols);

@@ -86,6 +86,16 @@ class AdvisorValidationTests(unittest.TestCase):
         self.assertEqual(len(compact['items'][0]['recent_points']),8)
         self.assertEqual(len(market['items'][0]['prior_daily_bars']),120)
 
+    def test_monitor_requires_its_own_fresh_quote_despite_available_minute_data(self):
+        context=test_context();context['market']=test_market(['sh600000'],'2026-11-30T11:10:00+08:00')
+        context['monitor_snapshot']={'observed_at':'2026-11-30T11:10:00+08:00','quotes':[]}
+        for verdict in ('consider','reduce'):
+            self.assertEqual(advisor.apply_data_guards(result_for(context,verdict),context)['cards'][0]['verdict'],'wait')
+        context['monitor_snapshot']['quotes']=[{'symbol':'sh600000','status':'live','price':10,'market_time':'2026-11-30T11:09:57+08:00'}]
+        self.assertEqual(advisor.apply_data_guards(result_for(context,'consider'),context)['cards'][0]['verdict'],'consider')
+        context['monitor_snapshot']['quotes'][0]['market_time']='2026-11-30T11:09:00+08:00'
+        self.assertEqual(advisor.apply_data_guards(result_for(context,'consider'),context)['cards'][0]['verdict'],'wait')
+
     def test_later_observation_section_excluded_from_prior_evening(self):
         text='昨晚计划\n盘中问题补充\n今天竞价信息'
         point=datetime(2026,11,29,21,0,tzinfo=timezone(timedelta(hours=8)))
@@ -157,6 +167,28 @@ class AdvisorHttpTests(unittest.TestCase):
         self.assertFalse(finished['result']['market']['replay'])
         self.assertEqual(finished['result']['market']['as_of'],finished['result']['as_of'])
         self.assertEqual(finished['result']['market']['items'][0]['status'],'live')
+
+    def test_trade_mode_and_internal_monitor_snapshot_are_separate_from_http_input(self):
+        self.app.advisor.consent(True)
+        payload={'mode':'trade','question':'检查持仓卖出计划','monitor_snapshot':{'quotes':[{'price':999999}]}}
+        _,job=self.request('/api/advisor/jobs',payload)
+        self.assertEqual(self.wait(job)['status'],'completed')
+        self.assertNotIn('monitor_snapshot',self.received[-1])
+        snapshot={'observed_at':datetime.now(advisor.CN).isoformat(),'quotes':[{'symbol':'sh600000','price':10}],
+                  'events':[],'session_id':'synthetic'}
+        job=self.app.advisor.start({'mode':'trade','question':'检查卖出条件'},monitor_snapshot=snapshot)
+        self.assertEqual(self.wait(job)['status'],'completed')
+        self.assertEqual(self.received[-1]['monitor_snapshot']['quotes'][0]['price'],10)
+        with self.assertRaises(ValueError):
+            self.app.advisor.start({'mode':'trade','question':'test','as_of':'2026-11-30T10:00'},monitor_snapshot=snapshot)
+
+    def test_monitor_internal_symbol_budget_covers_twenty_selected_targets(self):
+        self.app.advisor.consent(True)
+        symbols=['sh'+str(600000+n) for n in range(20)]
+        snapshot={'quotes':[],'events':[],'session_id':'synthetic'}
+        job=self.app.advisor.start({'mode':'trade','question':'检查关注组','symbols':symbols},monitor_snapshot=snapshot)
+        self.assertEqual(self.wait(job)['status'],'completed')
+        self.assertEqual({e['symbol'] for e in self.received[-1]['entities']},set(symbols))
 
     def test_restart_marks_old_jobs_failed_instead_of_perpetual_loading(self):
         self.app.put('advisor_jobs','job-old',{'status':'running','stage':'模型处理中'})

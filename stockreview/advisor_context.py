@@ -156,8 +156,8 @@ def _question_names(question):
     found = []
     for chunk in re.split(r"[，,、；;。！？?!\n]+", question):
         chunk = chunk.strip()
-        chunk = re.sub(r"^(?:你觉得|我觉得|我认为|请问|为什么|为何|对比一下|比较一下|对比|比较|帮我看看|看看|那么|比如|例如|现在|目前|准备买入|考虑买入|打算买入|准备加仓|考虑加仓|打算加仓|想要买入|想要买|想买入|想加仓|要买入|想买|要买|加仓|买入|我)+", "", chunk)
-        chunk = re.sub(r"(?:哪个(?:更好|好|更强|强|更合适|更值得买)|怎么样|如何|怎么选|谁更好|谁更强|值得买吗|可以吗|更好|更强|更合适|不如|更差|差|好|呢|吗)+$", "", chunk).strip()
+        chunk = re.sub(r"^(?:你觉得|我觉得|我认为|请问|为什么|为何|对比一下|比较一下|对比|比较|帮我看看|看看|那么|比如|例如|现在|目前|准备买入|考虑买入|打算买入|准备加仓|考虑加仓|打算加仓|想要买入|想要买|想买入|想加仓|要买入|想买|要买|加仓|买入|是否继续持有|继续持有|是否持有|想继续持有|准备卖出|考虑卖出|打算卖出|想要卖出|想卖出|想要卖|想卖|准备减仓|考虑减仓|打算减仓|想减仓|要不要卖|该不该卖|卖出|减仓|清仓|持有|我)+", "", chunk)
+        chunk = re.sub(r"(?:哪个(?:更好|好|更强|强|更合适|更值得买)|怎么样|如何|怎么选|谁更好|谁更强|值得买吗|可以吗|是否继续持有|是否持有|继续持有|还能留|还能拿|还该留|继续拿着|要不要卖|该不该卖|该卖吗|该减仓吗|更好|更强|更合适|不如|更差|差|好|呢|吗)+$", "", chunk).strip()
         pieces = re.split(r"(?:为什么不如|为什么比|不如|还是|对比|相比|比较|\s+vs\s+|比|和|与)", chunk, flags=re.I)
         # A two-character name ending in 和/与 is not split into a one-character
         # guessed identity. Ambiguous concatenated names remain unresolved.
@@ -324,6 +324,15 @@ def _ranked_scenarios(text, question):
     if (not scored or {item[1] for item in scored} <= {"add_position_budget"}) and re.search(r"买入|想买|准备买|考虑买|打算买|加仓|开仓|能买吗", question):
         for key in ("repriced_entry", "post_rally_chase"):
             scored.append((1, key, SCENARIOS[key][0]))
+    # A request to sell/keep a position is not itself evidence that the position
+    # is strong, weak or invalidated. Supply both conditional retention and exit
+    # precedents, rather than interpreting the requested action as a verdict.
+    holding_keys = {"retain_relative_strength", "laggard_invalidation", "add_position_budget"}
+    selected = {item[1] for item in scored}
+    if selected <= holding_keys and re.search(r"卖出|想卖|准备卖|考虑卖|打算卖|减仓|清仓|止盈|止损|持有|还能(?:留|拿)|继续(?:留|拿)|该不该卖|要不要卖|该卖", question):
+        for key in ("retain_relative_strength", "laggard_invalidation"):
+            if key not in selected:
+                scored.append((1, key, SCENARIOS[key][0]))
     return sorted(scored, key=lambda item: (-item[0], item[1]))
 
 

@@ -196,6 +196,38 @@ class AdvisorContextTests(unittest.TestCase):
                 self.assertEqual(result["entities"],[])
                 self.assertTrue(any("未唯一确认" in text for text in result["unresolved"]))
 
+    def test_short_sell_reduce_or_hold_question_keeps_retention_and_exit_conditions(self):
+        keep=self.article("retain", "反弹时仍跟随板块的持仓可以按原计划观察，不因浮盈就急着换股。")
+        keep_boundary=self.article("retain-boundary", "但是板块走强而持仓持续掉队，需要重新审视，不能无限格局。")
+        exit_case=self.article("exit", "卖出应当依据原失效条件，不能让主观看好盖过已出现的退出证据。")
+        exit_boundary=self.article("exit-boundary", "但单次竞价不强不能证明全天失败，随后是否承接修复仍需观察。")
+        packs={"packs":[
+            {"id":"retain_relative_strength","support":[self.ref(keep)],"counter_or_boundary":[self.ref(keep_boundary,role="counter")]},
+            {"id":"laggard_invalidation","support":[self.ref(exit_case)],"counter_or_boundary":[self.ref(exit_boundary,role="boundary")]}]}
+        (Path(self.temp.name)/"historical-context-packs.json").write_text(json.dumps(packs),encoding="utf-8")
+        for question in ("现在想卖出测试精密", "考虑减仓测试精密", "测试精密是否继续持有", "测试精密还能留吗"):
+            with self.subTest(question=question):
+                result=self.build("",question=question)
+            self.assertEqual({e["article_id"] for e in result["evidence"]},{r["id"] for r in (keep,keep_boundary,exit_case,exit_boundary)})
+            self.assertEqual({e["role"] for e in result["evidence"]},{"support","counter","boundary"})
+            self.assertTrue(all(e["quote"] in next(r["body"] for r in (keep,keep_boundary,exit_case,exit_boundary) if r["id"]==e["article_id"]) for e in result["evidence"]))
+
+    def test_sell_and_hold_name_lookup_sends_only_exact_short_name(self):
+        reply={"items":[{"name":"测试精密","symbol":"sz000001"}]}
+        for question, expected in (("现在想卖测试精密","测试精密"),
+                                   ("我准备减仓测试精密","测试精密"),
+                                   ("是否继续持有测试精密","测试精密"),
+                                   ("测试精密还能留吗","测试精密"),
+                                   ("现在想卖测式精密","测式精密")):
+            with self.subTest(question=question), patch.object(advisor_context.planning,"search_symbols",return_value=reply) as search:
+                result=advisor_context.build_advisor_context("",question=question,as_of="2024-02-01",db_path=self.path)
+            search.assert_called_once_with(expected)
+            if expected=="测试精密":
+                self.assertEqual([e["symbol"] for e in result["entities"]],["sz000001"])
+            else:
+                self.assertEqual(result["entities"],[])
+                self.assertTrue(any("未唯一确认" in text for text in result["unresolved"]))
+
 
 if __name__ == "__main__":
     unittest.main()

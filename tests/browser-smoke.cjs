@@ -34,6 +34,8 @@ async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http
   await page.getByLabel('粘贴你的复盘',{exact:true}).fill('仅用于页面切换验收的合成文本，不调用模型。');
   await page.getByRole('tab',{name:'买入前问一下',exact:true}).click();
   await page.getByLabel('现在想买什么，犹豫在哪里？',{exact:true}).fill('仅验证表单保留，不提交买入问题。');
+  await page.getByRole('tab',{name:'卖出 / 持有',exact:true}).click();
+  await page.getByLabel('现在考虑减仓、退出，还是继续持有？',{exact:true}).waitFor();
   await page.getByRole('tab',{name:'复盘建议',exact:true}).click();
   assert.equal(await page.getByLabel('粘贴你的复盘',{exact:true}).inputValue(),'仅用于页面切换验收的合成文本，不调用模型。');
   checks.push('advisor is default; modes preserve draft without model request');
@@ -110,10 +112,10 @@ async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http
   await page.screenshot({path:path.join(output,'research.png'),fullPage:true});
   const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'复盘记录',exact:true}).click();const download=await downloadPromise;await download.saveAs(path.join(output,'export.json'));assert.ok(JSON.parse(fs.readFileSync(path.join(output,'export.json'),'utf8')).items.length===1);checks.push('export actual records');
   await page.setViewportSize({width:390,height:844});
-  for(const name of ['复盘建议','详细计划','盘中核验','经验与原文','复盘与统计','研究与设置']){
+  for(const name of ['复盘建议','自动盯盘','详细计划','盘中核验','经验与原文','复盘与统计','研究与设置']){
     await nav(name);const widths=await page.evaluate(()=>({body:document.documentElement.scrollWidth,viewport:innerWidth}));assert.ok(widths.body<=widths.viewport+1,`${name} overflows: ${JSON.stringify(widths)}`);
   }
-  await page.screenshot({path:path.join(output,'mobile.png'),fullPage:true});checks.push('six pages mobile no horizontal overflow');
+  await page.screenshot({path:path.join(output,'mobile.png'),fullPage:true});checks.push('seven pages mobile no horizontal overflow');
   assert.deepEqual(advisorWrites,[]);checks.push('advisor never starts model or changes consent during regression');
   assert.deepEqual(errors,[]);
   fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({ok:true,checks,errors},null,2));

@@ -62,6 +62,9 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(quote["name"], "平安银行")
         self.assertEqual(quote["price"], 12.23)
         self.assertEqual(quote["prev_close"], 12.45)
+        self.assertEqual(quote["open_price"], 12.45)
+        self.assertEqual(quote["high"], 12.47)
+        self.assertEqual(quote["low"], 12.13)
         self.assertAlmostEqual(quote["change_pct"], -1.7671, places=4)
         self.assertEqual(quote["amount"], 2605535117)
         self.assertEqual(quote["volume"], 2122408)
@@ -143,6 +146,33 @@ class MarketTests(unittest.TestCase):
             fields[index] = value
             self.assertIsNone(market.parse_quote("sz000001", fields, self.clock.now)["price"])
         self.assertIsNone(market.parse_quote("sz000001", ["51"], self.clock.now)["price"])
+
+    def test_optional_open_high_low_fail_independently_of_valid_core_price(self):
+        original = REAL_QUOTE.split('"')[1].split("~")
+        for index, value, key in ((5, "", "open_price"), (5, "NaN", "open_price"),
+                                  (5, "0", "open_price"), (5, "99", "open_price"),
+                                  (33, "bad", "high"), (33, "12.20", "high"),
+                                  (34, "Inf", "low"), (34, "12.30", "low")):
+            with self.subTest(index=index, value=value):
+                fields = original.copy(); fields[index] = value
+                quote = market.parse_quote("sz000001", fields, self.clock.now)
+                self.assertEqual(quote["price"], 12.23)
+                self.assertEqual(quote["status"], "closed")
+                self.assertIsNone(quote["error"])
+                self.assertIsNone(quote[key])
+        fields = original.copy()
+        for index in (5, 33, 34): fields[index] = ""
+        quote = market.parse_quote("sz000001", fields, self.clock.now)
+        self.assertEqual(quote["price"], 12.23)
+        self.assertTrue(all(quote[key] is None for key in ("open_price", "high", "low")))
+
+    def test_optional_inverted_daily_range_is_not_reported(self):
+        fields = REAL_QUOTE.split('"')[1].split("~")
+        fields[33], fields[34] = "10", "20"
+        quote = market.parse_quote("sz000001", fields, self.clock.now)
+        self.assertEqual(quote["price"], 12.23)
+        self.assertIsNone(quote["high"])
+        self.assertIsNone(quote["low"])
 
     def test_real_history_fixture_prices_unadjusted_and_limit(self):
         self.use_history()

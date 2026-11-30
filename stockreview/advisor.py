@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime,timedelta,timezone
 import json
+import math
 from pathlib import Path
 import re
 import threading
@@ -26,23 +27,23 @@ def as_of_time(value=None,now=None):
     return result
 
 
-def normalize_request(data):
+def normalize_request(data,max_symbols=12):
     if not isinstance(data,dict): raise ValueError('请求格式错误')
     mode=data.get('mode','review')
-    if mode not in ('review','buy'): raise ValueError('请选择复盘建议或买入前核对')
+    if mode not in ('review','buy','trade'): raise ValueError('请选择复盘建议或交易前核对')
     result={'mode':mode}
     for key,limit in (('journal_text',30000),('question',3000),('review_id',100)):
         value=data.get(key,'')
         if value is None: value=''
         if not isinstance(value,str) or len(value)>limit: raise ValueError(key+' 过长或格式不正确')
         result[key]=value.strip()
-    if mode=='buy' and not result['question']: raise ValueError('先写下想买的票和当前想法')
+    if mode in ('buy','trade') and not result['question']: raise ValueError('先写下想核对的交易与当前想法')
     if mode=='review' and not result['journal_text'] and not result['review_id']: raise ValueError('请粘贴复盘或选择已有记录')
     result['as_of']=as_of_time(data.get('as_of')).isoformat(timespec='seconds')
     result['explicit_as_of']=bool(data.get('as_of'))
     for key in ('symbols','comparison_symbols'):
         values=data.get(key,[])
-        if not isinstance(values,list) or len(values)>12: raise ValueError('每组最多12个证券代码')
+        if not isinstance(values,list) or len(values)>max_symbols: raise ValueError(f'每组最多{max_symbols}个证券代码')
         parsed=[]
         for value in values:
             sym=decisions.symbol(value)
@@ -61,7 +62,7 @@ def clean_source_text(text,review,cutoff):
     return text
 
 
-def model_market_snapshot(market):
+def model_market_snapshot(market,compact=False):
     """Bound the transmitted history while keeping full source data locally."""
     result=copy.deepcopy(market)
     for item in result.get('items',[]):
@@ -69,9 +70,9 @@ def model_market_snapshot(market):
         closes=[b['close'] for b in bars if isinstance(b.get('close'),(int,float))]
         item['prior_daily_sma']={str(n):round(sum(closes[-n:])/n,4) for n in (5,10,20,60) if len(closes)>=n}
         item['prior_daily_sma_through']=bars[-1]['date'] if bars else None
-        item['prior_daily_bars']=bars[-20:]
-        item['recent_points']=item.get('recent_points',[])[-8:]
-    result['context_window']='展示最近20个已结束交易日和8个已完成分钟；均线仅使用判断日之前日线，完整原始行情保存在本地'
+        item['prior_daily_bars']=bars[-(10 if compact else 20):]
+        item['recent_points']=item.get('recent_points',[])[-(4 if compact else 8):]
+    result['context_window']=('展示最近10个已结束交易日和4个已完成分钟' if compact else '展示最近20个已结束交易日和8个已完成分钟')+'；均线仅使用判断日之前日线，完整原始行情保存在本地'
     return result
 
 
@@ -84,8 +85,21 @@ def apply_data_guards(output,context):
     facts={item.get('symbol'):item for item in items}
     point=as_of_time(market['as_of']) if market.get('as_of') else None
     too_early=point is not None and point.hour*60+point.minute<=570
+    snapshot=context.get('monitor_snapshot')
+    live_facts={q.get('symbol'):q for q in snapshot.get('quotes',[])} if snapshot else {}
     def insufficient(symbol):
         item=facts.get(symbol,{})
+        if snapshot:
+            quote=live_facts.get(symbol,{})
+            try:
+                reference=datetime.fromisoformat(snapshot['observed_at'])
+                stamp=datetime.fromisoformat(quote['market_time'])
+                price=quote.get('price')
+                fresh=(quote.get('status')=='live' and not quote.get('error')
+                    and isinstance(price,(int,float)) and not isinstance(price,bool) and math.isfinite(price) and price>0
+                    and -2<=(reference-stamp).total_seconds()<=15)
+            except (ValueError,TypeError,KeyError):fresh=False
+            if not fresh:return True
         return too_early or item.get('price') is None or item.get('status') in ('unavailable','stale','error','closed')
     changed=False
     for card in result['cards']:
@@ -95,17 +109,17 @@ def apply_data_guards(output,context):
                 alternative['reason']='当前为休市、首分钟或缺少有效行情，无法据此支持立即买入；需在可交易时点重新比较买点。'
                 alternative['data_guard']='缺少立即执行的行情依据'
         symbols=card.get('symbols',[])
-        if card['verdict']=='consider' and (not symbols or any(insufficient(s) for s in symbols)):
+        if card['verdict'] in ('consider','reduce') and (not symbols or any(insufficient(s) for s in symbols)):
             changed=True
             card['verdict']='wait'
             card['title']='先观察，等待有效买点证据'
-            card['judgment']='先观察，当前证据不足以支持这笔立即买入。'
+            card['judgment']='先观察，当前证据不足以支持这笔立即交易。'
             card['reason']='当前为休市、首分钟或缺少有效行情，原观点仅可用于准备观察计划，不能当作立即执行信号。'
             card['condition']='补齐当时有效行情和实际承接后再判断；开盘或更低价格本身不构成放行。'
             card['data_guard']='缺失/过期数据或首分钟不足，已将正向参与意见限制为观察'
     if changed:
         result['title']='当前时点的观察建议'
-        result['summary']='当前证据不足以支持立即买入，先按下方条件观察；有效行情出现后再重新判断。'
+        result['summary']='当前证据不足以支持立即交易，先按下方条件观察；有效行情出现后再重新判断。'
     return result
 
 
@@ -137,9 +151,12 @@ class AdvisorService:
             stored=self.app.put('advisor_jobs',job['id'],job)
             job.update(stored)
 
-    def start(self,data):
+    def start(self,data,monitor_snapshot=None):
         if not self.status()['consent']: raise ValueError('尚未授权模型读取本次复盘与精选摘录，请先确认数据用途')
-        request=normalize_request(data)
+        request=normalize_request(data,max_symbols=20 if monitor_snapshot is not None else 12)
+        if monitor_snapshot is not None:
+            if request['explicit_as_of']:raise ValueError('历史回放不能混入当前盯盘报价')
+            request['monitor_snapshot']=copy.deepcopy(monitor_snapshot)
         review=self.app.get('reviews',request['review_id']) if request['review_id'] else None
         if request['review_id'] and not review: raise ValueError('选择的复盘不存在')
         if not request['journal_text'] and review: request['journal_text']=str(review.get('journal_text',''))[:30000]
@@ -183,8 +200,12 @@ class AdvisorService:
             for sym in request['symbols']+request['comparison_symbols']:
                 if sym not in known:
                     entities.append({'symbol':sym,'name':names.get(sym,sym),'role':'comparison' if sym in request['comparison_symbols'] else 'target','source':'user_explicit_code','sector':''}); known.add(sym)
-            if len(entities)>18:
-                entities=entities[:18]; selected.setdefault('limitations',[]).append('证券超过18个，仅分析前18个，请缩小候选范围')
+            limit=20 if request.get('monitor_snapshot') else 18
+            if request.get('monitor_snapshot'):
+                priority={s:n for n,s in enumerate(request['symbols'])}
+                entities.sort(key=lambda e:priority.get(e['symbol'],100))
+            if len(entities)>limit:
+                entities=entities[:limit]; selected.setdefault('limitations',[]).append(f'证券超过{limit}个，仅分析优先列出的{limit}个，请缩小候选范围')
             self._persist(job,stage='获取指定时点行情与同组候选')
             builder=self.market_builder or build_market_context
             market=builder([e['symbol'] for e in entities if e.get('symbol')],as_of=request['as_of'])
@@ -207,8 +228,13 @@ class AdvisorService:
             portfolio['profile']={k:profile.get(k) for k in ('max_positions','max_exposure_pct','max_daily_loss_pct')}
             context={'mode':request['mode'],'journal_text':text,'question':request['question'],
                      'as_of':request['as_of'],'entities':entities,'unresolved':selected.get('unresolved',[]),
-                     'portfolio':portfolio,'evidence':selected.get('evidence',[]),'market':model_market_snapshot(market),
+                     'portfolio':portfolio,'evidence':selected.get('evidence',[]),'market':model_market_snapshot(market,compact=bool(request.get('monitor_snapshot'))),
                      'context_limitations':selected.get('limitations',[])}
+            if request.get('monitor_snapshot'):
+                snapshot=request['monitor_snapshot']
+                snapshot['quotes']=[q for q in snapshot.get('quotes',[]) if q.get('symbol') in {e['symbol'] for e in entities}]
+                context['monitor_snapshot']=snapshot
+                context['context_limitations'].append('实时快照和已完成分钟轨迹分别保留时点；价格异动只触发复核，不证明高潮或题材后排。')
             # Only context-selected source content, not local filesystem locations, leaves the machine.
             for evidence in context['evidence']: evidence.pop('path',None)
             self.app.put('advisor_inputs',job['id'],context)
@@ -222,8 +248,9 @@ class AdvisorService:
                         engine='codex',created_at=storage.now(),evidence=context['evidence'],market=market,
                         input_summary={'journal_characters':len(text),'question':request['question'],
                                        'entities':entities,'portfolio':portfolio,'unresolved':context['unresolved']},
-                        request={k:v for k,v in request.items() if k!='journal_text'},model_metadata=metadata,
+                        request={k:v for k,v in request.items() if k not in ('journal_text','monitor_snapshot')},model_metadata=metadata,
                         input_id=job['id'])
+            if context.get('monitor_snapshot'):report['monitor_snapshot']=context['monitor_snapshot']
             report['limitations']=list(dict.fromkeys(output.get('limitations',[])+context['context_limitations']+market.get('limitations',[])))
             saved=self.app.put('advisor_reports',report['id'],report)
             self.app.event('advisor_generated',saved['id'],{'input_id':job['id'],'as_of':request['as_of'],'engine':'codex'})

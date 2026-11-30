@@ -35,6 +35,8 @@ class Application:
             storage.put_record('settings','watchlist',{'items':[]},db_path)
         from .advisor import AdvisorService
         self.advisor=AdvisorService(self)
+        from .monitor import MonitorService
+        self.monitor=MonitorService(self)
 
     def get(self,kind,id): return storage.get_record(kind,id,self.db_path)
     def put(self,kind,id,value,expected=None): return storage.put_record(kind,id,value,self.db_path,expected)
@@ -198,6 +200,11 @@ class Handler(BaseHTTPRequestHandler):
             text=data.get('journal_text','')
             if not isinstance(text,str) or len(text)>150000: raise ValueError('复盘文字格式错误或过长')
             return self.json(planning.extract_plan(text,watchlist=app.get('settings','watchlist').get('items',[])))
+        if path=='/api/monitor' and method=='GET':return self.json(app.monitor.status())
+        if path=='/api/monitor/start' and method=='POST':return self.json(app.monitor.start(data))
+        if path=='/api/monitor/tick' and method=='POST':return self.json(app.monitor.tick(data.get('session_id')))
+        if path=='/api/monitor/stop' and method=='POST':return self.json(app.monitor.stop(data.get('session_id')))
+        if path=='/api/monitor/watch' and method=='POST':return self.json(app.monitor.add_watch(data.get('symbol')))
         if path=='/api/advisor/status' and method=='GET':
             return self.json(app.advisor.status())
         if path=='/api/advisor/consent' and method=='POST':

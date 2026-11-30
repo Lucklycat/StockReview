@@ -1,0 +1,143 @@
+'use strict';
+// Entirely synthetic API, isolated browser profile, no running application or model calls.
+const {chromium}=require('playwright');
+const http=require('node:http');
+const fs=require('node:fs');
+const path=require('node:path');
+const assert=require('node:assert/strict');
+const root=path.resolve(__dirname,'..');
+const output=path.join(root,'data','qa','monitor-'+new Date().toISOString().replace(/[:.]/g,'-'));
+fs.mkdirSync(output,{recursive:true});
+const server=http.createServer((req,res)=>{
+  const filename=req.url==='/'?'index.html':req.url.slice(1).split('?')[0];
+  if(!['index.html','app.js','advisor.js','monitor.js','styles.css'].includes(filename)){res.writeHead(404);return res.end();}
+  res.setHeader('Content-Type',filename.endsWith('.js')?'application/javascript':filename.endsWith('.css')?'text/css':'text/html');
+  res.end(fs.readFileSync(path.join(root,'web',filename)));
+});
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(check,label){for(let i=0;i<150;i++){if(await check())return;await delay(20);}throw Error('Timed out: '+label);}
+const copy=value=>JSON.parse(JSON.stringify(value));
+const stamp='2026-11-30T10:00:00+08:00';
+const review={id:'synthetic-review',date:'2026-11-29',phase:'盘前',journal_text:'合成验收复盘：原计划失效时复核持仓。',holdings:[{symbol:'sz000001',name:'合成持仓'}],candidates:[{symbol:'sh600001',name:'合成候选'}]};
+const watchlist=Array.from({length:22},(_,i)=>({symbol:`sh${600000+i}`,name:`合成证券 ${i+1}`}));
+const report={id:'synthetic-report',title:'合成验收 · 持仓与计划复核',mode:'trade',as_of:stamp,created_at:'2026-11-30T10:00:02+08:00',summary:'这里只验证显示与交互，不是投资建议。',cards:[{title:'原计划失效需要复核',judgment:'先检查失效条件，再考虑减仓。',reason:'合成观察中出现原计划需要重新核验的变化。',condition:'以原计划的失效条件和当时可交易性为准。',verdict:'reduce',evidence_ids:['evidence-1']},{title:'行情不等于结论',judgment:'价格短时变动本身不能决定卖出。',reason:'本条只展示当批行情与原计划推断。',condition:'观察缺口补齐后再改变判断。',verdict:'wait',evidence_ids:[]}],evidence:[{id:'evidence-1',article_id:'synthetic-article',title:'合成原文：计划与失效',quote:'原计划需要明确失效条件。',content_hash:'synthetic-hash',date:'2020-01-01',source:'合成验收'}],limitations:['全部证券、事件与报告均为合成验收数据。']};
+const quote=(status='live')=>({symbol:'sh600000',name:'合成证券 1',price:10.12,change_pct:1.2,market_time:'2026-11-30T10:00:03+08:00',received_at:'2026-11-30T10:00:04+08:00',source:'合成行情接口',cached:false,status});
+const event=id=>({id,symbol:'sh600000',name:'合成证券 1',kind:'quick_move',title:`合成变化 ${id}`,message:'仅用于验证关键变化提示，不代表真实行情。',severity:'warning',observed_at:'2026-11-30T10:00:03+08:00',source:'price_observation',metrics:{delta_pct:1.2}});
+const initial=()=>({session_id:null,running:false,status:'stopped',config:{symbols:['sh600000'],review_id:'',auto_advice:true},watchlist:copy(watchlist),quotes:[],events:[],new_event_ids:[],advisor_job:null,latest_report:null,last_checked_at:null,next_poll_ms:3000,warning:'',pending_reassessment:false});
+let snapshot=initial(),consent=true,startFailure=false,tickBehavior=null,startBehavior=null;
+const counts={start:0,tick:0,stop:0,watch:0,model:0,consent:0};
+const requests=[],errors=[],checks=[];let inTick=0,maxTick=0;
+async function routeApi(route){
+  const request=route.request(),url=new URL(request.url()),name=url.pathname,method=request.method();
+  const body=method==='GET'?null:request.postDataJSON();requests.push({name,method,body,query:url.search});
+  const respond=(value,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(value)});
+  if(method!=='GET')assert.equal(request.headers()['x-stockreview-token'],'synthetic-token');
+  if(name==='/api/bootstrap')return respond({token:'synthetic-token',app:{version:'TEST'},profile:{},reviews:[review],rules:[],stats:{}});
+  if(name==='/api/reviews')return respond({items:[review]});
+  if(name==='/api/reviews/synthetic-review')return respond(review);
+  if(name==='/api/advisor/status')return respond({available:true,consent,engine:'codex'});
+  if(name==='/api/advisor/reports')return respond({items:[]});
+  if(name==='/api/advisor/jobs'&&method==='POST'){counts.model++;assert.equal(body.mode,'trade');return respond({id:'synthetic-job',status:'completed',result:report});}
+  if(name==='/api/advisor/consent'){counts.consent++;return respond({error:'Unexpected consent request'},500);}
+  if(name==='/api/articles/synthetic-article')return respond({id:'synthetic-article',title:'合成原文：计划与失效',content_hash:'synthetic-hash',source:'合成验收',body:'原计划需要明确失效条件。',images:[]});
+  if(name==='/api/monitor'&&method==='GET')return respond(snapshot);
+  if(name==='/api/monitor/watch'){
+    counts.watch++;const item={symbol:body.symbol,name:'核验后的合成证券'};snapshot.watchlist.push(item);return respond({item,items:snapshot.watchlist});
+  }
+  if(name==='/api/monitor/start'){
+    counts.start++;if(startFailure){startFailure=false;return respond({error:'合成启动失败'},500);}
+    snapshot={...snapshot,config:body,session_id:`synthetic-session-${counts.start}`,running:true,status:'running',quotes:[],events:[],new_event_ids:[],latest_report:null,advisor_job:null,next_poll_ms:3000,warning:''};
+    if(startBehavior){const behavior=startBehavior;startBehavior=null;return behavior(respond,copy(snapshot));}
+    return respond(snapshot);
+  }
+  if(name==='/api/monitor/stop'){counts.stop++;snapshot={...snapshot,running:false,status:'stopped',new_event_ids:[]};return respond(snapshot);}
+  if(name==='/api/monitor/tick'){
+    counts.tick++;inTick++;maxTick=Math.max(maxTick,inTick);
+    try{
+      if(tickBehavior){const behavior=tickBehavior;tickBehavior=null;return await behavior(respond,copy(snapshot));}
+      snapshot={...snapshot,quotes:[quote()],last_checked_at:'2026-11-30T10:00:04+08:00',new_event_ids:[]};return await respond(snapshot);
+    }finally{inTick--;}
+  }
+  throw Error(`Unmocked API ${method} ${name}`);
+}
+async function prepare(page){
+  page.setDefaultTimeout(7000);
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.route('**/api/**',route=>routeApi(route).catch(error=>{errors.push(error.message);return route.abort();}));
+  await page.addInitScript(()=>{
+    window.__sounds=0;window.__audioFailure=false;window.__resumeFailure=false;window.__visibility='visible';
+    Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>window.__visibility});
+    class SyntheticAudioContext{
+      constructor(){this.state='suspended';this.currentTime=0;this.destination={};}
+      async resume(){if(window.__resumeFailure)throw Error('合成音频拒绝');this.state='running';}
+      createOscillator(){if(window.__audioFailure)throw Error('合成播放失败');return {frequency:{value:0},connect(){},disconnect(){},start(){window.__sounds++;},stop(){}};}
+      createGain(){return {gain:{setValueAtTime(){},linearRampToValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};}
+    }
+    window.AudioContext=SyntheticAudioContext;
+  });
+  await page.clock.install({time:new Date('2026-11-30T02:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-11-30T02:00:00Z'));
+}
+(async()=>{
+  let browser,page;
+  try{
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const base=`http://127.0.0.1:${server.address().port}`;
+    browser=await chromium.launch({headless:true,channel:process.env.STOCKREVIEW_BROWSER_CHANNEL||'chrome'});
+    page=await browser.newPage({viewport:{width:1440,height:1050},timezoneId:'Asia/Shanghai'});await prepare(page);
+    const nav=async name=>{await page.getByRole('link',{name:new RegExp(name)}).click();await page.getByRole('heading',{name,exact:true}).waitFor();};
+    const advance=async ms=>{await page.clock.runFor(ms);await delay(35);};
+    const sounds=()=>page.evaluate(()=>window.__sounds);
+    const start=async()=>{const before=counts.start;await page.getByRole('button',{name:/^(开始|继续)盯盘$/}).click();await until(()=>counts.start===before+1,'start');await page.getByText('正在检查报价',{exact:true}).waitFor();await delay(40);};
+    const stop=async()=>{const before=counts.stop;await page.getByRole('button',{name:'停止盯盘',exact:true}).click();await until(()=>counts.stop===before+1,'stop');await until(()=>page.getByRole('button',{name:'继续盯盘',exact:true}).isEnabled(),'continue enabled');};
+    await page.goto(base+'/#monitor');await page.getByRole('heading',{name:'自动盯盘',exact:true}).waitFor();await page.getByLabel('关注 合成证券 1',{exact:true}).waitFor();
+    await advance(10000);assert.equal(counts.start,0);assert.equal(counts.tick,0);assert.equal(counts.model,0);
+    for(let i=2;i<=20;i++)await page.getByLabel(`关注 合成证券 ${i}`,{exact:true}).check();
+    await page.getByLabel('关注 合成证券 21',{exact:true}).click();assert.equal(await page.getByLabel('关注 合成证券 21',{exact:true}).isChecked(),false);
+    for(let i=2;i<=20;i++)await page.getByLabel(`关注 合成证券 ${i}`,{exact:true}).uncheck();
+    checks.push('opening does not start polling or a model; at most 20 selected');
+    await page.getByLabel('按代码添加关注',{exact:true}).fill('430001');await page.getByRole('button',{name:'核验并添加',exact:true}).click();await page.getByLabel('关注 核验后的合成证券',{exact:true}).waitFor();assert.equal(counts.watch,1);
+    await page.getByLabel('关联复盘（可选）',{exact:true}).selectOption(review.id);await page.getByRole('button',{name:'载入持仓与候选',exact:true}).click();await page.getByLabel('关注 合成持仓',{exact:true}).waitFor();assert.equal(counts.watch,1);assert.equal(await page.getByLabel('关键变化后自动生成建议',{exact:true}).isChecked(),true);
+    checks.push('code verification and saved review load; review symbols avoid duplicate watch requests');
+    startFailure=true;await page.getByRole('button',{name:'开始盯盘',exact:true}).click();await page.getByText('合成启动失败',{exact:true}).waitFor();assert.equal(await page.getByLabel('关联复盘（可选）',{exact:true}).isEnabled(),true);
+    await start();assert.equal(counts.consent,0);const startBody=requests.findLast(item=>item.name==='/api/monitor/start').body;assert.deepEqual(startBody.symbols,['sh600000','bj430001','sz000001','sh600001']);assert.equal(startBody.review_id,review.id);assert.equal(startBody.auto_advice,true);
+    let release;
+    tickBehavior=(respond,old)=>new Promise(resolve=>{release=async()=>{snapshot={...old,quotes:[quote()],events:[event('one')],new_event_ids:['one'],latest_report:report,advisor_job:{id:'auto-synthetic',status:'completed',stage:'合成分析已完成'},last_checked_at:'2026-11-30T10:00:04+08:00'};await respond(snapshot);resolve();};});
+    await advance(3001);await until(()=>Boolean(release),'delayed first tick');await advance(9000);assert.equal(counts.tick,1);assert.equal(maxTick,1);await release();await until(async()=>await sounds()===2,'first event sound');
+    await page.getByText('先检查失效条件，再考虑减仓。',{exact:true}).waitFor();await page.getByText('建议依据截至 2026/11/30 10:00:00',{exact:true}).waitFor();await page.getByText('供应商近期报价',{exact:true}).waitFor();await page.getByText('未命中缓存',{exact:true}).waitFor();
+    checks.push('explicit start passes token/review/auto flag; only one quote request pending; report time remains separate');
+    tickBehavior=async respond=>{snapshot={...snapshot,new_event_ids:['one']};await respond(snapshot);};await advance(3001);await until(()=>counts.tick===2,'repeat event');assert.equal(await sounds(),2);
+    await page.getByRole('button',{name:'静音',exact:true}).click();tickBehavior=async respond=>{snapshot={...snapshot,events:[event('one'),event('two')],new_event_ids:['two']};await respond(snapshot);};await advance(3001);await page.getByText('合成变化 two',{exact:true}).waitFor();assert.equal(await sounds(),2);
+    await page.getByRole('button',{name:'开启声音',exact:true}).click();await page.evaluate(()=>window.__audioFailure=true);await page.getByRole('button',{name:'试听提示音',exact:true}).click();await page.getByText(/提示音播放失败：合成播放失败/).waitFor();await page.evaluate(()=>window.__audioFailure=false);await page.getByRole('button',{name:'试听提示音',exact:true}).click();assert.equal(await sounds(),4);
+    checks.push('same event does not ring twice; mute works; playback failure visible and retry succeeds');
+    await page.locator('.monitor-advice').first().locator('summary').click();await page.getByRole('button',{name:'阅读原文',exact:true}).click();await page.getByRole('heading',{name:'合成原文：计划与失效',exact:true}).waitFor();assert.equal(requests.findLast(item=>item.name==='/api/articles/synthetic-article').query,'?content_hash=synthetic-hash');await page.getByRole('button',{name:'关闭详情',exact:true}).click();
+    await page.locator('.monitor-advice').nth(1).locator('summary').click();await page.getByText('本条依据本次行情或原计划推断，没有引用历史原文。',{exact:true}).waitFor();
+    await page.evaluate(()=>{document.activeElement?.blur();window.scrollTo(0,0);});await page.screenshot({path:path.join(output,'monitor-desktop.png'),fullPage:true});
+    await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.screenshot({path:path.join(output,'monitor-mobile.png'),fullPage:true});await page.setViewportSize({width:1440,height:1050});
+    checks.push('evidence drawer preserves content hash; market-only card honest; desktop and mobile layout');
+    const beforeHidden=counts.tick,stopBefore=counts.stop;await page.evaluate(()=>{window.__visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));});await until(()=>counts.stop===stopBefore+1,'hidden stop');await advance(12000);assert.equal(counts.tick,beforeHidden);
+    await page.evaluate(()=>{window.__visibility='visible';document.dispatchEvent(new Event('visibilitychange'));});await advance(6000);assert.equal(counts.tick,beforeHidden);await page.getByRole('button',{name:'继续盯盘',exact:true}).waitFor();
+    checks.push('hidden page stops and visible page requires explicit continuation');
+    await start();tickBehavior=async respond=>{snapshot={...snapshot,status:'closed',quotes:[quote('closed')],next_poll_ms:60000,warning:'合成休市快照',new_event_ids:[]};await respond(snapshot);};await advance(3001);await page.getByText('休市 · 降频检查',{exact:true}).waitFor();const closedCount=counts.tick;await advance(59000);assert.equal(counts.tick,closedCount);await advance(1001);await until(()=>counts.tick===closedCount+1,'closed 60 second backoff');await stop();
+    checks.push('closed quotes labelled and server 60 second interval honored');
+    await start();tickBehavior=async respond=>respond({error:'合成行情连接失败'},503);await advance(3001);await page.getByText(/本批报价未完成：合成行情连接失败/).waitFor();const failedCount=counts.tick;await advance(5000);assert.equal(counts.tick,failedCount);await advance(1001);await until(()=>counts.tick===failedCount+1,'error backoff');await stop();
+    checks.push('failed request backs off without inventing quotes; retry resumes');
+    await start();const stopCountBeforeMismatch=counts.stop;const soundsBeforeMismatch=await sounds();tickBehavior=async(respond,old)=>respond({...old,session_id:'foreign-session',quotes:[{...quote(),price:9999}],events:[event('foreign')],new_event_ids:['foreign']});await advance(3001);await page.getByText('这批响应不属于本页会话，未采用其报价、事件或建议。',{exact:true}).waitFor();const mismatchCount=counts.tick;await advance(9000);assert.equal(counts.tick,mismatchCount);assert.equal(counts.stop,stopCountBeforeMismatch);assert.equal(await sounds(),soundsBeforeMismatch);assert.equal(await page.getByText('合成变化 foreign',{exact:true}).count(),0);
+    checks.push('foreign session response is discarded, local polling stops, other session is untouched');
+    await start();const stopsBeforeConflict=counts.stop;tickBehavior=async respond=>respond({error:'盯盘会话已变化，请重新开始'},409);await advance(3001);await page.getByText('盯盘会话已被新会话替代，本页已暂停。请核对后手动继续。',{exact:true}).waitFor();const conflictCount=counts.tick;await advance(12000);assert.equal(counts.tick,conflictCount);assert.equal(counts.stop,stopsBeforeConflict);
+    checks.push('HTTP 409 stops local polling immediately and never stops the replacement session');
+    await start();let lateRelease;tickBehavior=(respond,old)=>new Promise(resolve=>{lateRelease=async()=>{await respond({...old,events:[event('late')],new_event_ids:['late']});resolve();};});await advance(3001);await until(()=>Boolean(lateRelease),'pending navigation tick');const beforeLate=await sounds();await nav('复盘建议');await until(()=>counts.stop>=4,'navigation stop');await lateRelease();await advance(12000);assert.equal(await sounds(),beforeLate);const leftCount=counts.tick;await advance(9000);assert.equal(counts.tick,leftCount);
+    checks.push('leaving navigation stops and late response cannot notify or restart');
+    await page.getByRole('tab',{name:'卖出 / 持有',exact:true}).click();await page.getByLabel('现在考虑减仓、退出，还是继续持有？',{exact:true}).fill('合成测试：持仓原计划失效后怎么核验？');await page.getByRole('button',{name:'看看卖出与持有',exact:true}).click();await page.getByText('考虑减仓/退出',{exact:true}).waitFor();assert.equal(counts.model,1);assert.equal(counts.consent,0);await page.getByText('交易建议',{exact:true}).first().waitFor();
+    checks.push('trade tab sends mode=trade, shows reduce verdict, never repeats existing consent');
+    await nav('自动盯盘');await until(()=>page.getByRole('button',{name:'继续盯盘',exact:true}).isEnabled(),'ready after return');let releaseStart;startBehavior=(respond,old)=>new Promise(resolve=>{releaseStart=async()=>{await respond(old);resolve();};});await page.getByRole('button',{name:'继续盯盘',exact:true}).click();await until(()=>Boolean(releaseStart),'pending start');await nav('复盘建议');const stopsBeforeLateStart=counts.stop;await releaseStart();await until(()=>counts.stop===stopsBeforeLateStart+1,'late start stopped');await advance(9000);assert.equal(counts.tick,leftCount);
+    checks.push('leaving while start is pending stops the returned session and never begins polling');
+    consent=false;const second=await browser.newPage({viewport:{width:390,height:844},timezoneId:'Asia/Shanghai'});await prepare(second);await second.goto(base+'/#monitor');await second.getByText(/尚未授权模型读取精选上下文/).waitFor();assert.equal(counts.consent,0);await second.close();
+    checks.push('missing authorization explained without silently granting it or blocking quote-only use');
+    assert.equal(maxTick,1);assert.deepEqual(errors,[]);assert.equal(counts.consent,0);
+    fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({ok:true,checks,counts,errors},null,2));console.log(JSON.stringify({ok:true,checks,counts,output},null,2));
+  }catch(error){
+    if(page){await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});fs.writeFileSync(path.join(output,'failure-body.txt'),await page.locator('body').innerText().catch(()=>''));}
+    fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({ok:false,checks,counts,errors,error:String(error)},null,2));console.error(error);console.log('Artifacts:',output);process.exitCode=1;
+  }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+})();
