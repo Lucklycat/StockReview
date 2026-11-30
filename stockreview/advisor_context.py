@@ -348,14 +348,26 @@ def _snapshot(db, article_id, content_hash):
     return json.loads(old[0]) if old else None
 
 
-def _verified_evidence(db, spec, theme, cutoff, role=None):
+def _verified_evidence(db, spec, theme, cutoff, role=None, cache=None):
     if not isinstance(spec, dict):
         return None
     article_id, digest, quote = spec.get("article_id"), spec.get("content_hash"), spec.get("quote")
     if not isinstance(quote, str) or not quote.strip() or not isinstance(digest, str) or not digest:
         return None
-    row = _snapshot(db, article_id, digest)
-    if not row or not row.get("published_at") or row["published_at"] >= cutoff.isoformat():
+    key = (article_id, digest)
+    if cache is not None and key in cache:
+        row = cache[key]
+    else:
+        row = _snapshot(db, article_id, digest)
+        if cache is not None:
+            cache[key] = row
+    if not row or row.get("content_hash") != digest:
+        return None
+    try:
+        published = date.fromisoformat(row.get("published_at") or "")
+    except (ValueError, TypeError):
+        return None
+    if published >= cutoff:
         return None
     if quote not in row["body"]:
         return None
@@ -384,7 +396,7 @@ def _verified_evidence(db, spec, theme, cutoff, role=None):
             "role": evidence_role, "theme": theme}
 
 
-def _packed_evidence(db, data_dir, ranked, cutoff, limitations):
+def _packed_evidence(db, data_dir, ranked, cutoff, limitations, limit=10):
     path = data_dir / "historical-context-packs.json"
     if not path.is_file():
         return []
@@ -411,14 +423,16 @@ def _packed_evidence(db, data_dir, ranked, cutoff, limitations):
                     result.append(item)
                     seen.add(item["id"])
                     break
-            if len(result) >= 10:
+            if len(result) >= limit:
                 return result
     return result
 
 
-def _fallback_evidence(db, ranked, cutoff, existing):
-    result, seen = list(existing), {e["id"] for e in existing}
-    for _, key, theme in ranked[:4]:
+def _fallback_evidence(db, ranked, cutoff, existing, limit=10, scenario_limit=4):
+    result, seen = list(existing[:limit]), {e["id"] for e in existing[:limit]}
+    if len(result) >= limit:
+        return result
+    for _, key, theme in ranked[:scenario_limit]:
         cues = SCENARIOS[key][1]
         clauses = ["a.active=1", "a.published_at<?"]
         params = [cutoff.isoformat()]
@@ -446,14 +460,102 @@ def _fallback_evidence(db, ranked, cutoff, existing):
                     seen.add(item["id"])
                     added += 1
                     break
-            if len(result) >= 10 or added >= 2:
+            if len(result) >= limit or added >= 2:
                 break
-        if len(result) >= 10:
+        if len(result) >= limit:
             break
     return result
 
 
-def build_advisor_context(text, question="", review=None, as_of=None, db_path=None):
+def _distinct_evidence(items, limit=24):
+    """Deduplicate the actual passage, including repeated cross-source copies."""
+    result, seen = [], set()
+    for item in items:
+        normalized = re.sub(r"\s+", "", item["quote"])
+        if normalized in seen:
+            continue
+        # A shorter selection from the same paragraph is not a second lesson.
+        if any(item["article_id"] == old["article_id"] and
+               (normalized in re.sub(r"\s+", "", old["quote"]) or
+                re.sub(r"\s+", "", old["quote"]) in normalized) for old in result):
+            continue
+        result.append(item)
+        seen.add(normalized)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _creed_theme_evidence(db, cutoff, existing, limit=24):
+    """Broaden coverage using candidate themes, not automatically proven rules."""
+    from .knowledge import THEMES
+
+    result = _distinct_evidence(existing, limit)
+    related = {SCENARIOS[key][0]: theme for key, theme in FALLBACK_THEMES.items()}
+    covered = {related.get(e["theme"], e["theme"]) for e in result}
+    themes = sorted(THEMES, key=lambda row: row[0] in covered)
+    pools, snapshots = {}, {}
+    for theme, level, cues in themes:
+        rows = db.execute(
+            "SELECT c.*,a.content_hash FROM sr_cases c JOIN sr_articles a ON a.id=c.article_id "
+            "WHERE a.active=1 AND a.published_at<? AND c.theme=? "
+            "ORDER BY a.published_at DESC,c.id LIMIT 48", (cutoff.isoformat(), theme)).fetchall()
+        # Prefer a contextual condition/reflection over a disconnected price
+        # mention. The label remains candidate/context, never a validation.
+        rows = sorted(rows, key=lambda row: (
+            not bool(re.search(r"如果|但是|不代表|不一定|应该|不能|需要|不要|原则|教训|以后|反思|总结", row["excerpt"])),
+            not bool(re.search(r"但是|不代表|不一定|失败|错误|卖飞|不要", row["excerpt"]))))
+        pool = []
+        for row in rows:
+            try:
+                details = json.loads(row["details_json"])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(details, dict):
+                continue
+            for ref in details.get("evidence", []):
+                quote = ref.get("quote", "") if isinstance(ref, dict) else ""
+                if (not isinstance(quote, str) or len(quote.strip()) < 20
+                        or not any(cue in quote for cue in cues)):
+                    continue
+                role = "boundary" if re.search(r"但是|不代表|不一定|失败|错误|卖飞|不要", quote) else "context"
+                item = _verified_evidence(db, {"article_id":row["article_id"],
+                    "content_hash":row["content_hash"],"quote":quote}, theme, cutoff, role, cache=snapshots)
+                if item:
+                    pool.append(item)
+        pools[theme] = _distinct_evidence(pool, 12)
+    # One passage per theme per round prevents a frequent topic from using the
+    # entire budget. Missing themes get their first chance before covered ones.
+    for _ in range(2):
+        for theme, _, _ in themes:
+            if len(result) >= limit:
+                return result
+            for item in pools[theme]:
+                if sum(e["article_id"] == item["article_id"] for e in result) >= 3:
+                    continue
+                merged = _distinct_evidence(result + [item], limit)
+                if len(merged) > len(result):
+                    result = merged
+                    break
+    return result
+
+
+def _creed_evidence(db, data_dir, ranked, cutoff, limitations):
+    prioritized = list(ranked)
+    present = {item[1] for item in prioritized}
+    prioritized += [(0, key, theme) for key, (theme, _) in SCENARIOS.items() if key not in present]
+    # Preserve paired support/boundaries from relevant packs, leaving room for
+    # topics such as regime, catalysts, process/outcome and seasonal hypotheses.
+    evidence = _packed_evidence(db, data_dir, prioritized, cutoff, limitations, limit=16)
+    if not evidence:
+        evidence = _fallback_evidence(db, prioritized, cutoff, [], limit=16, scenario_limit=8)
+    evidence = _creed_theme_evidence(db, cutoff, evidence, limit=24)
+    limitations.append("每日清单先取当前相关场景，再补其他道法术主题；通用检索片段仍是候选文本，正反角色须结合全文判读，不能用来证明收益优势或当前个股辨识度。")
+    limitations.append("证据条数不等于独立经验条数；提醒须按不同适用条件归纳，不能拆分重复禁令凑满15条。")
+    return evidence
+
+
+def _build_context(text, question="", review=None, as_of=None, db_path=None, creed=False):
     """Return compact, dated context without altering records or ranking stocks."""
     if not isinstance(text, str) or not isinstance(question, str):
         raise ValueError("复盘与问题必须是文字")
@@ -479,16 +581,31 @@ def build_advisor_context(text, question="", review=None, as_of=None, db_path=No
         result.update(entities=entities, unresolved=unresolved)
         ranked = _ranked_scenarios(text, question)
         try:
-            evidence = _packed_evidence(db, path.parent, ranked, cutoff, limitations)
-            if not evidence:
-                evidence = _fallback_evidence(db, ranked, cutoff, [])
-                if evidence:
-                    limitations.append("未取得可用情境包，使用关键词与限制措辞检索的上下文候选，正反角色尚待人工判读。")
-            elif not any(e["role"] in {"counter", "boundary"} for e in evidence):
-                evidence = _fallback_evidence(db, ranked, cutoff, evidence[:8])
-            result["evidence"] = evidence[:10]
+            if creed:
+                evidence = _creed_evidence(db, path.parent, ranked, cutoff, limitations)
+            else:
+                evidence = _packed_evidence(db, path.parent, ranked, cutoff, limitations)
+                if not evidence:
+                    evidence = _fallback_evidence(db, ranked, cutoff, [])
+                    if evidence:
+                        limitations.append("未取得可用情境包，使用关键词与限制措辞检索的上下文候选，正反角色尚待人工判读。")
+                elif not any(e["role"] in {"counter", "boundary"} for e in evidence):
+                    evidence = _fallback_evidence(db, ranked, cutoff, evidence[:8])
+            result["evidence"] = evidence[:24 if creed else 10]
+            if creed and not evidence:
+                limitations.append("没有早于日报判断日且通过原文校验的历史证据，不能生成每日经验清单。")
             if not any(e["role"] in {"counter", "boundary"} for e in evidence):
                 limitations.append("没有找到满足时间与原文校验的反例，不能将单侧材料视为已验证结论。")
         except (sqlite3.Error, ValueError, TypeError, KeyError):
             limitations.append("部分知识索引无法读取，未将未核实的引文传给模型。")
     return result
+
+
+def build_advisor_context(text, question="", review=None, as_of=None, db_path=None):
+    """Return the normal compact context, with at most ten verified passages."""
+    return _build_context(text, question, review, as_of, db_path)
+
+
+def build_creed_context(text, question="", review=None, as_of=None, db_path=None):
+    """Return relevant and varied daily-reminder material, at most 24 passages."""
+    return _build_context(text, question, review, as_of, db_path, creed=True)

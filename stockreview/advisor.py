@@ -13,6 +13,7 @@ from . import storage,decisions,advisor_model
 from .config import DATA_DIR
 
 CN=timezone(timedelta(hours=8))
+CREED_BENCHMARKS=(('sh000001','上证指数'),('sz399001','深证成指'),('sz399006','创业板指'),('sh000688','科创50'))
 
 
 def as_of_time(value=None,now=None):
@@ -30,7 +31,7 @@ def as_of_time(value=None,now=None):
 def normalize_request(data,max_symbols=12):
     if not isinstance(data,dict): raise ValueError('请求格式错误')
     mode=data.get('mode','review')
-    if mode not in ('review','buy','trade'): raise ValueError('请选择复盘建议或交易前核对')
+    if mode not in ('review','buy','trade','creed'): raise ValueError('请选择复盘建议、交易核对或每日祖训')
     result={'mode':mode}
     for key,limit in (('journal_text',30000),('question',3000),('review_id',100)):
         value=data.get(key,'')
@@ -57,7 +58,7 @@ def clean_source_text(text,review,cutoff):
     # A previous walkthrough appended a Monday observation to the Sunday text.
     # It is a distinct section, never evidence available before that day.
     source_day=review.get('source_authored_date') if review else None
-    if source_day and cutoff.date().isoformat()<=source_day:
+    if source_day and (cutoff.date().isoformat()<=source_day or cutoff.hour*60+cutoff.minute<570):
         text=text.split('\n盘中问题补充',1)[0]
     return text
 
@@ -127,6 +128,7 @@ class AdvisorService:
     def __init__(self,app,model_runner=None,market_builder=None,context_builder=None):
         self.app=app; self.db_path=app.db_path
         self.model_runner=model_runner or advisor_model.generate
+        self.creed_runner=None
         self.market_builder=market_builder
         self.context_builder=context_builder
         self.lock=threading.Lock(); self.jobs={}
@@ -159,6 +161,27 @@ class AdvisorService:
             request['monitor_snapshot']=copy.deepcopy(monitor_snapshot)
         review=self.app.get('reviews',request['review_id']) if request['review_id'] else None
         if request['review_id'] and not review: raise ValueError('选择的复盘不存在')
+        if request['mode']=='creed' and review:
+            source_day=str(review.get('source_authored_date') or review.get('date') or '')
+            try:source_date=datetime.strptime(source_day,'%Y-%m-%d').date()
+            except ValueError:raise ValueError('所选复盘缺少有效日期，请先补充日期或仅粘贴原文')
+            if source_date>as_of_time(request['as_of']).date():
+                raise ValueError('所选复盘晚于判断日期，请选择当时已存在的复盘')
+        request['review_selection']='selected' if review else 'pasted' if request['journal_text'] else 'none'
+        if request['mode']=='creed' and review and request['journal_text'] and request['journal_text']!=str(review.get('journal_text','')).strip():
+            request['review_selection']='edited_selected'
+        if request['mode']=='creed' and not review and not request['journal_text']:
+            cutoff_day=request['as_of'][:10]
+            eligible=[]
+            for item in self.app.records('reviews'):
+                day=str(item.get('source_authored_date') or item.get('date') or '')
+                try:day=datetime.strptime(day,'%Y-%m-%d').date().isoformat()
+                except ValueError:continue
+                if day<cutoff_day and str(item.get('journal_text','')).strip():
+                    eligible.append((day,str(item.get('updated_at','')),item))
+            if eligible:
+                review=max(eligible,key=lambda entry:entry[:2])[2]
+                request['review_id']=review['id'];request['review_selection']='latest_available'
         if not request['journal_text'] and review: request['journal_text']=str(review.get('journal_text',''))[:30000]
         # No silent truncation of user-entered text. Historical snapshots are bounded above.
         with self.lock:
@@ -178,12 +201,23 @@ class AdvisorService:
 
     def reports(self):
         fields=('id','mode','title','summary','as_of','created_at','engine','request','cards')
-        return [{k:r.get(k) for k in fields} for r in self.app.records('advisor_reports')[:50]]
+        return [{k:r.get(k) for k in fields} for r in self.app.records('advisor_reports') if r.get('mode')!='creed'][:50]
+
+    def latest_creed(self):
+        # Reports are immutable; insertion order resolves jobs completed in the same second.
+        report=None
+        with storage.connect(self.db_path) as db:
+            for row in db.execute("SELECT data FROM records WHERE kind='advisor_reports' ORDER BY rowid DESC"):
+                candidate=json.loads(row['data'])
+                if candidate.get('mode')=='creed':
+                    report=candidate;break
+        today=datetime.now(CN).date().isoformat()
+        return {'report':report,'today':today,'generated_today':bool(report and str(report.get('as_of',''))[:10]==today and not report.get('market',{}).get('replay'))}
 
     def _run(self,job,request,review):
         try:
             self._persist(job,status='running',stage='整理正文和历史依据')
-            from .advisor_context import build_advisor_context
+            from .advisor_context import build_advisor_context,build_creed_context
             from .market_context import build_market_context
             cutoff=as_of_time(request['as_of'])
             text=clean_source_text(request['journal_text'],review,cutoff)
@@ -191,16 +225,28 @@ class AdvisorService:
             safe_review={k:review.get(k) for k in ('id','date','source_authored_date','holdings','candidates')} if review else {}
             for key in ('holdings','candidates'):
                 safe_review[key]=[{k:c.get(k) for k in ('symbol','name','sector')} for c in safe_review.get(key,[]) or []]
-            build=self.context_builder or build_advisor_context
+            is_creed=request['mode']=='creed'
+            build=self.context_builder or (build_creed_context if is_creed else build_advisor_context)
             selected=build(text,question=request['question'],review=safe_review,as_of=request['as_of'],db_path=self.db_path)
+            if is_creed and not selected.get('evidence'):
+                raise ValueError('未找到可核验的历史依据，请先导入历史文章；没有编造祖训。')
             entities=selected.get('entities',[])
             known={e['symbol'] for e in entities if e.get('symbol')}
             watchlist=self.app.get('settings','watchlist') or {}
             names={i.get('symbol'):i.get('name') for i in watchlist.get('items',[])}
+            if is_creed:
+                if not entities:
+                    for row in watchlist.get('items',[])[:12]:
+                        if re.fullmatch(r'(sh|sz|bj)\d{6}',str(row.get('symbol',''))):
+                            entities.append({'symbol':row['symbol'],'name':row.get('name',row['symbol']),
+                                             'role':'watchlist','sector':row.get('sector',''),'source':'local_watchlist'})
+                benchmark_symbols={s for s,_ in CREED_BENCHMARKS}
+                entities=[{'symbol':s,'name':n,'role':'benchmark','source':'public_index','sector':''} for s,n in CREED_BENCHMARKS]+[e for e in entities if e.get('symbol') not in benchmark_symbols]
+                known={e['symbol'] for e in entities}
             for sym in request['symbols']+request['comparison_symbols']:
                 if sym not in known:
                     entities.append({'symbol':sym,'name':names.get(sym,sym),'role':'comparison' if sym in request['comparison_symbols'] else 'target','source':'user_explicit_code','sector':''}); known.add(sym)
-            limit=20 if request.get('monitor_snapshot') else 18
+            limit=20 if request.get('monitor_snapshot') or is_creed else 18
             if request.get('monitor_snapshot'):
                 priority={s:n for n,s in enumerate(request['symbols'])}
                 entities.sort(key=lambda e:priority.get(e['symbol'],100))
@@ -228,8 +274,17 @@ class AdvisorService:
             portfolio['profile']={k:profile.get(k) for k in ('max_positions','max_exposure_pct','max_daily_loss_pct')}
             context={'mode':request['mode'],'journal_text':text,'question':request['question'],
                      'as_of':request['as_of'],'entities':entities,'unresolved':selected.get('unresolved',[]),
-                     'portfolio':portfolio,'evidence':selected.get('evidence',[]),'market':model_market_snapshot(market,compact=bool(request.get('monitor_snapshot'))),
+                     'portfolio':portfolio,'evidence':selected.get('evidence',[]),'market':model_market_snapshot(market,compact=is_creed or bool(request.get('monitor_snapshot'))),
                      'context_limitations':selected.get('limitations',[])}
+            source_review={'review_id':review.get('id') if review else None,'review_date':review.get('date') if review else None,
+                'review_authored_date':review.get('source_authored_date') if review else None,'review_selection':request['review_selection']}
+            context['source_review']=source_review
+            if is_creed:
+                context['context_limitations'].append('指数与所选证券仅提供价格背景，未验证全市场情绪、板块完整排名或当前谁是后排。常驻提醒不等于今天已经触发。')
+                if request['review_selection']=='edited_selected':
+                    context['context_limitations'].append('本次正文是所选复盘的修改稿；原记录日期不证明修改内容当时已存在，修改稿写作时点未核验。')
+                if review and (review.get('source_authored_date') or review.get('date'))==request['as_of'][:10]:
+                    context['context_limitations'].append('原复盘与判断时点同日，但没有明确写作时刻；不能声称全部正文在该分钟之前已经存在。')
             if request.get('monitor_snapshot'):
                 snapshot=request['monitor_snapshot']
                 snapshot['quotes']=[q for q in snapshot.get('quotes',[]) if q.get('symbol') in {e['symbol'] for e in entities}]
@@ -239,15 +294,20 @@ class AdvisorService:
             for evidence in context['evidence']: evidence.pop('path',None)
             self.app.put('advisor_inputs',job['id'],context)
             if not self.status()['consent']: raise ValueError('生成前模型授权已撤回，资料未发送')
-            self._persist(job,stage='Codex 正在比较行情、原计划和历史经验')
+            self._persist(job,stage='Codex 正在整理每日祖训与历史出处' if is_creed else 'Codex 正在比较行情、原计划和历史经验')
             runtime=(Path(self.db_path).parent if self.db_path else DATA_DIR)/'advisor-runtime'
-            output,metadata=self.model_runner(context,directory=runtime)
-            advisor_model.validate_output(output,context)
-            output=apply_data_guards(output,context)
+            if is_creed:
+                from . import creed_model
+                output,metadata=(self.creed_runner or creed_model.generate)(context,directory=runtime)
+                creed_model.validate_output(output,context)
+            else:
+                output,metadata=self.model_runner(context,directory=runtime)
+                advisor_model.validate_output(output,context)
+                output=apply_data_guards(output,context)
             report=dict(output,id=storage.new_id('advice_'),mode=request['mode'],as_of=request['as_of'],
                         engine='codex',created_at=storage.now(),evidence=context['evidence'],market=market,
                         input_summary={'journal_characters':len(text),'question':request['question'],
-                                       'entities':entities,'portfolio':portfolio,'unresolved':context['unresolved']},
+                                       'entities':entities,'portfolio':portfolio,'unresolved':context['unresolved'],**source_review},
                         request={k:v for k,v in request.items() if k not in ('journal_text','monitor_snapshot')},model_metadata=metadata,
                         input_id=job['id'])
             if context.get('monitor_snapshot'):report['monitor_snapshot']=context['monitor_snapshot']

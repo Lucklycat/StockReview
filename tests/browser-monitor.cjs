@@ -10,7 +10,7 @@ const output=path.join(root,'data','qa','monitor-'+new Date().toISOString().repl
 fs.mkdirSync(output,{recursive:true});
 const server=http.createServer((req,res)=>{
   const filename=req.url==='/'?'index.html':req.url.slice(1).split('?')[0];
-  if(!['index.html','app.js','advisor.js','monitor.js','styles.css'].includes(filename)){res.writeHead(404);return res.end();}
+  if(!['index.html','app.js','advisor.js','creed.js','monitor.js','styles.css'].includes(filename)){res.writeHead(404);return res.end();}
   res.setHeader('Content-Type',filename.endsWith('.js')?'application/javascript':filename.endsWith('.css')?'text/css':'text/html');
   res.end(fs.readFileSync(path.join(root,'web',filename)));
 });
@@ -37,6 +37,7 @@ async function routeApi(route){
   if(name==='/api/reviews/synthetic-review')return respond(review);
   if(name==='/api/advisor/status')return respond({available:true,consent,engine:'codex'});
   if(name==='/api/advisor/reports')return respond({items:[]});
+  if(name==='/api/creed/latest')return respond({report:null,today:'2026-11-30',generated_today:false});
   if(name==='/api/advisor/jobs'&&method==='POST'){counts.model++;assert.equal(body.mode,'trade');return respond({id:'synthetic-job',status:'completed',result:report});}
   if(name==='/api/advisor/consent'){counts.consent++;return respond({error:'Unexpected consent request'},500);}
   if(name==='/api/articles/synthetic-article')return respond({id:'synthetic-article',title:'合成原文：计划与失效',content_hash:'synthetic-hash',source:'合成验收',body:'原计划需要明确失效条件。',images:[]});

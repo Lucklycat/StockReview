@@ -38,6 +38,12 @@ class AdvisorContextTests(unittest.TestCase):
         value = {"packs":[{"id":key,"support":support,"counter_or_boundary":counter or []}]}
         (Path(self.temp.name) / "historical-context-packs.json").write_text(json.dumps(value), encoding="utf-8")
 
+    def case(self, article, theme, suffix=""):
+        with storage.connect(self.path) as db:
+            db.execute("INSERT INTO sr_cases VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                article["id"]+suffix,article["id"],article["title"],article["published_at"],article["source"],theme,
+                "道",article["body"],"candidate","retrospective",json.dumps({"evidence":[{"quote":article["body"]}]})))
+
     def build(self, text="普涨后是否追高", **kwargs):
         with patch.object(advisor_context.planning, "search_symbols", return_value={"items":[],"error":""}):
             return advisor_context.build_advisor_context(text, db_path=self.path, as_of=kwargs.pop("as_of", "2024-02-01"), **kwargs)
@@ -227,6 +233,64 @@ class AdvisorContextTests(unittest.TestCase):
             else:
                 self.assertEqual(result["entities"],[])
                 self.assertTrue(any("未唯一确认" in text for text in result["unresolved"]))
+
+    def test_creed_prioritizes_relevant_pair_then_broadens_topics_with_bounded_budget(self):
+        packs=[]
+        for index, key in enumerate(advisor_context.SCENARIOS):
+            support=self.article("pack-"+str(index), f"场景{key}需要依据当时可见的条件核验，不能将计划或偏好自动变成已经成立的事实。")
+            boundary=self.article("boundary-"+str(index), f"但是场景{key}也有例外，条件变化以后应重新检查，不能把这一经历当作永远正确的结论。")
+            packs.append({"id":key,"support":[self.ref(support)],"counter_or_boundary":[self.ref(boundary,role="counter")]})
+        (Path(self.temp.name)/"historical-context-packs.json").write_text(json.dumps({"packs":packs}),encoding="utf-8")
+        for index,(theme,_,_) in enumerate(knowledge.THEMES):
+            article=self.article("theme-"+str(index), f"针对{theme}，需要单独检查这一类条件与实际观察，不能将其他主题的经验直接套入本场景。")
+            self.case(article,theme)
+        text="低吸遇到高开，竞价和换手都改变了原计划。"
+        result=advisor_context.build_creed_context(text,as_of="2024-02-01",db_path=self.path)
+        self.assertEqual(len(result["evidence"]),24)
+        self.assertEqual([e["theme"] for e in result["evidence"][:2]],["低吸重新定价"]*2)
+        self.assertEqual([e["role"] for e in result["evidence"][:2]],["support","counter"])
+        related={advisor_context.SCENARIOS[k][0]:v for k,v in advisor_context.FALLBACK_THEMES.items()}
+        covered={related.get(e["theme"],e["theme"]) for e in result["evidence"]}
+        self.assertEqual(covered,{theme for theme,_,_ in knowledge.THEMES})
+        self.assertTrue(all(len(e["quote"])<=500 for e in result["evidence"]))
+        self.assertLessEqual(len(self.build(text)["evidence"]),10)
+
+    def test_creed_filters_publication_day_before_limit_and_verifies_every_ref(self):
+        old=self.article("valid", "季节窗口只是待验证假设，需要明确对应年份和条件，不能只选成功年份。")
+        same=self.article("same-day", "季节窗口的当日收盘总结不能放进当天盘前清单，避免形成事后已知的信息。", "2024-02-01", "2024-01-01")
+        future=self.article("future-day", "季节窗口的未来总结不能提前使用，即使写的是过去发生的交易也不可以。", "2024-02-02", "2024-01-01")
+        invalid=self.article("invalid-day", "季节窗口需要真实可核验的发表日期，日期损坏的材料不应当加入日报清单。", "2024-01-01invalid")
+        bad_hash=self.article("bad-hash", "普涨后追高需要条件，但此引用给出的哈希并未指向相同原文版本。")
+        unrelated=self.article("wrong-theme-neighbour", "如果指数站在均线以上需要继续观察，但仍要检查是否有足够承接，不能仅凭价格作决定。")
+        self.packs([dict(self.ref(bad_hash),content_hash="wrong-hash"),self.ref(same),self.ref(future)])
+        for article in (old,same,future,invalid):
+            self.case(article,"季节与事件窗口")
+        self.case(unrelated,"季节与事件窗口")
+        result=advisor_context.build_creed_context("普涨",as_of="2024-02-01",db_path=self.path)
+        self.assertEqual([e["article_id"] for e in result["evidence"]],[old["id"]])
+        self.assertEqual(result["evidence"][0]["content_hash"],old["content_hash"])
+
+    def test_creed_deduplicates_identical_passages_across_sources_and_themes(self):
+        body="如果条件没有满足就继续观察，但不能把一次失败推广成所有场景都不能参与。"
+        one=self.article("copy-one",body)
+        two=self.article("copy-two",body)
+        counter=self.article("separate", "但是条件满足仍需关注失效情形，后续结果不能反过来证明当时所有决定必然错误。")
+        self.packs([self.ref(one),self.ref(two)],[self.ref(counter,role="counter")])
+        for index,(theme,_,_) in enumerate(knowledge.THEMES):
+            self.case(two,theme,str(index))
+        result=advisor_context.build_creed_context("",as_of="2024-02-01",db_path=self.path)
+        self.assertEqual(len(result["evidence"]),2)
+        self.assertEqual(len({e["quote"] for e in result["evidence"]}),2)
+        self.assertTrue(any(e["role"]=="counter" for e in result["evidence"]))
+
+    def test_creed_empty_library_returns_no_fabricated_evidence_or_network_lookup(self):
+        with patch.object(advisor_context.planning,"search_symbols",side_effect=AssertionError("no question name")):
+            result=advisor_context.build_creed_context("",as_of="2024-02-01",db_path=self.path)
+        self.assertEqual(set(result),{"entities","unresolved","evidence","limitations"})
+        self.assertEqual(result["evidence"],[])
+        self.assertTrue(any("不能生成每日" in s for s in result["limitations"]))
+        with storage.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0],0)
 
 
 if __name__ == "__main__":

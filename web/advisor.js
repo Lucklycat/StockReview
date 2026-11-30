@@ -48,6 +48,7 @@
   function updateGenerateButton() {
     const b=document.querySelector('#advisor-generate');if(!b)return;
     b.disabled=jobActive() || !state.status || Boolean(state.statusError) || state.status.available!==true || (!consentEnabled()&&!state.consentChecked);
+    window.StockCreed?.refresh();
   }
   function draftPanel() {
     const {el,field,button,tag,note}=ctx;
@@ -162,7 +163,8 @@
   function draw() {
     if(!isActive())return;
     const {el,main,pageHeading,note,empty,button}=ctx;
-    main.replaceChildren(pageHeading('advice','贴复盘，或说说想买的票。重点判断先看，条件与历史依据再展开。'),el('div',{class:'advisor-layout'},el('div',{class:'advisor-main'},draftPanel(),el('div',{id:'advisor-job-panel'},jobPanel()),el('div',{id:'advisor-report-panel'},state.loadingReport?el('div',{class:'loading-screen'},el('span',{class:'spinner'}),'正在读取保存的建议…'):state.report?reportView(state.report):jobActive()?null:empty('先留下你的想法','无需填满风险表。把你知道的情况说清楚，不确定的地方交给本次建议一起检查。'))),el('aside',{class:'advisor-side'},historyPanel(),el('div',{class:'advisor-side-note'},el('span',{class:'eyebrow'},'KEEP THE CONTEXT'),el('h3',{},'每次判断都有一个时点'),el('p',{},'当前价格、原计划和候选比较变了，结论也可能变化。更强的股票，也需要合适的买点。'),button('打开详细计划',()=>ctx.navigate('desk'),'ghost',true)))));
+    const creed=window.StockCreed?.mount({...ctx,getDraft:()=>state.draft,getStatus:()=>state.status,hasConsent:consentEnabled,canGenerate:()=>Boolean(state.status?.available===true&&!state.statusError&&(consentEnabled()||state.consentChecked)),ensureConsent});
+    main.replaceChildren(pageHeading('advice','贴复盘，或说说想买的票。重点判断先看，条件与历史依据再展开。'),...(creed?[creed]:[]),el('div',{class:'advisor-layout'},el('div',{class:'advisor-main'},draftPanel(),el('div',{id:'advisor-job-panel'},jobPanel()),el('div',{id:'advisor-report-panel'},state.loadingReport?el('div',{class:'loading-screen'},el('span',{class:'spinner'}),'正在读取保存的建议…'):state.report?reportView(state.report):jobActive()?null:empty('先留下你的想法','无需填满风险表。把你知道的情况说清楚，不确定的地方交给本次建议一起检查。'))),el('aside',{class:'advisor-side'},historyPanel(),el('div',{class:'advisor-side-note'},el('span',{class:'eyebrow'},'KEEP THE CONTEXT'),el('h3',{},'每次判断都有一个时点'),el('p',{},'当前价格、原计划和候选比较变了，结论也可能变化。更强的股票，也需要合适的买点。'),button('打开详细计划',()=>ctx.navigate('desk'),'ghost',true)))));
     updateTimeMode();updateReviewLink();updateGenerateButton();updateInputChange();
   }
   function drawProgress() {
@@ -187,15 +189,18 @@
     if(mainSymbols.length)payload.symbols=mainSymbols;if(comparison.length)payload.comparison_symbols=comparison;
     return payload;
   }
-  async function submit() {
-    if(jobActive())return;
-    const payload=requestFromDraft();
+  async function ensureConsent() {
     if(!state.status||state.status.available!==true||state.statusError)throw new Error('本机 Codex 状态尚不可用，请先刷新状态。');
     if(!consentEnabled()){
       if(!state.consentChecked)throw new Error('请先勾选允许发送本次输入与精选上下文。');
       const result=await ctx.api('/api/advisor/consent',{method:'POST',body:{enabled:true}});state.status.consent=result.consent??result;await loadStatus();if(!consentEnabled())throw new Error('尚未确认授权状态，请刷新状态后重试。');
     }
-    await startJob(payload);
+    const engine=document.querySelector('#advisor-engine-panel');if(engine)engine.replaceChildren(renderStatus());
+    updateGenerateButton();
+  }
+  async function submit() {
+    if(jobActive())return;
+    const payload=requestFromDraft();await ensureConsent();await startJob(payload);
   }
   async function startJob(payload) {
     clearTimeout(timer);starting=true;state.jobError='';state.job=null;state.report=null;state.fromHistory=false;state.lastRequest=payload;draw();
@@ -231,7 +236,7 @@
   }
   async function render(helpers) {
     ctx=helpers;const current=++generation;draw();
-    const results=await Promise.allSettled([loadStatus(),loadReports(),ctx.fetchReviews()]);
+    const results=await Promise.allSettled([loadStatus(),loadReports(),ctx.fetchReviews(),window.StockCreed?.load()]);
     state.reviewError=results[2].status==='rejected'?'已有复盘暂时无法读取，仍可粘贴正文。':'';
     if(current!==generation||!isActive())return;
     draw();

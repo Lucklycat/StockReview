@@ -93,18 +93,21 @@ def validate_output(result, context):
     return result
 
 
-def generate(context, directory=None, timeout=240):
+def generate(context, directory=None, timeout=240, *, schema=None, instructions=None, validator=None):
     """No shell command interpolation, no credential reads and no fallback fake AI."""
+    schema=SCHEMA if schema is None else schema
+    instructions=INSTRUCTIONS if instructions is None else instructions
+    validator=validate_output if validator is None else validator
     binary=executable()
     if not binary: raise RuntimeError(status()['detail'])
     directory=Path(directory or DATA_DIR/'advisor-runtime')
     directory.mkdir(parents=True,exist_ok=True)
     run=Path(tempfile.mkdtemp(prefix='run-',dir=directory))
     schema_path=run/'schema.json'; output_path=run/'answer.json'
-    schema_path.write_text(json.dumps(SCHEMA,ensure_ascii=False),encoding='utf-8')
+    schema_path.write_text(json.dumps(schema,ensure_ascii=False),encoding='utf-8')
     payload=json.dumps(context,ensure_ascii=False,allow_nan=False)
     if len(payload)>100000: raise ValueError('精选上下文过大，请缩短复盘或候选列表')
-    prompt=INSTRUCTIONS+'\n\n以下JSON为唯一分析材料：\n'+payload
+    prompt=instructions+'\n\n以下JSON为唯一分析材料：\n'+payload
     command=[binary,'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only',
         '--disable','shell_tool','--disable','apps','--disable','multi_agent','--disable','multi_agent_v2',
         '-c','web_search="disabled"','-c','project_doc_max_bytes=0','-c','features.skip_host_skill_discovery=true',
@@ -127,6 +130,6 @@ def generate(context, directory=None, timeout=240):
     if any(e.get('item',{}).get('type') in forbidden for e in events):
         raise RuntimeError('模型尝试使用精选材料之外的工具，结果已拒绝')
     value=json.loads(output_path.read_text(encoding='utf-8-sig'))
-    validate_output(value,context)
+    validator(value,context)
     return value,{'engine':'codex','seconds':round(time.monotonic()-started,1),
                   'usage':next((e.get('usage') for e in reversed(events) if e.get('type')=='turn.completed'),None)}
