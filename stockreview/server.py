@@ -33,6 +33,8 @@ class Application:
             storage.put_record('settings','sources',{'paths':DEFAULT_SOURCES},db_path)
         if not storage.get_record('settings','watchlist',db_path):
             storage.put_record('settings','watchlist',{'items':[]},db_path)
+        from .advisor import AdvisorService
+        self.advisor=AdvisorService(self)
 
     def get(self,kind,id): return storage.get_record(kind,id,self.db_path)
     def put(self,kind,id,value,expected=None): return storage.put_record(kind,id,value,self.db_path,expected)
@@ -93,7 +95,7 @@ class Application:
 
     def analyze_review(self,review,use_quotes=False):
         from . import knowledge
-        syms=[c['symbol'] for c in review.get('candidates',[])]
+        syms=list(dict.fromkeys(c['symbol'] for c in review.get('candidates',[])+review.get('holdings',[])))
         quotes=self.quotes(syms).get('quotes',[]) if use_quotes and syms else []
         if not use_quotes:
             quotes=[q for s in syms if (q:=self.get('manual_quotes',s))]
@@ -196,6 +198,20 @@ class Handler(BaseHTTPRequestHandler):
             text=data.get('journal_text','')
             if not isinstance(text,str) or len(text)>150000: raise ValueError('复盘文字格式错误或过长')
             return self.json(planning.extract_plan(text,watchlist=app.get('settings','watchlist').get('items',[])))
+        if path=='/api/advisor/status' and method=='GET':
+            return self.json(app.advisor.status())
+        if path=='/api/advisor/consent' and method=='POST':
+            return self.json(app.advisor.consent(data.get('enabled')))
+        if path=='/api/advisor/jobs' and method=='POST':
+            return self.json(app.advisor.start(data),202)
+        if path.startswith('/api/advisor/jobs/') and method=='GET':
+            job=app.advisor.get_job(path.rsplit('/',1)[-1])
+            return self.json(job) if job else self.fail(404,'建议任务不存在')
+        if path=='/api/advisor/reports' and method=='GET':
+            return self.json({'items':app.advisor.reports()})
+        if path.startswith('/api/advisor/reports/') and method=='GET':
+            report=app.get('advisor_reports',path.rsplit('/',1)[-1])
+            return self.json(report) if report else self.fail(404,'建议记录不存在')
         if path=='/api/symbols' and method=='GET':
             from . import planning
             return self.json(planning.search_symbols(query.get('q','')))
@@ -411,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
         try: self.route(method)
         except storage.ConflictError as exc: self.fail(409,'版本冲突',str(exc))
         except (ValueError,TypeError,KeyError,IndexError) as exc: self.fail(400,'请检查输入',str(exc))
-        except (BrokenPipeError,ConnectionResetError): pass
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): pass
         except Exception as exc:
             traceback.print_exc()
             self.fail(500,'操作未完成','本地服务发生错误。请查看控制台并重试；原始文章未被修改。')
@@ -443,7 +459,7 @@ def main():
     if args.do_import: server.app.start_import()
     url=f'http://127.0.0.1:{server.server_port}'
     print('StockReview '+__version__+' — '+url,flush=True)
-    print('Local data stays on this computer. Ctrl+C stops the service.',flush=True)
+    print('Records are stored locally; authorized advisor requests send current input, selected market data and excerpts to OpenAI via local Codex. Ctrl+C stops the service.',flush=True)
     if args.open:
         import webbrowser
         webbrowser.open(url)

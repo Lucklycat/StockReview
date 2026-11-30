@@ -16,15 +16,17 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-FUTURE = r"明日(?:操作)?计划|明天(?:操作)?计划|后续计划|新开仓|新开|明日预案|明天预案"
-PAST = r"今天操作|今日操作|昨日操作|昨天操作|今日交易|今日复盘|今日总结|持仓计划|持仓处理|现有持仓|持仓|市场观察|市场复盘|风险提示|总结|复盘"
-HEADING = re.compile(r"^\s*(?:#{1,6}\s*)?(?:[一二三四五六七八九十\d]+[、.）)]\s*)?(?:\*\*)?[【\[]?(?P<title>" + FUTURE + "|" + PAST + r")[】\]]?(?:\*\*)?\s*(?:[：:]\s*|$)")
+FUTURE = r"(?:次日|明日|明天)(?:操作)?计划|后续计划|新开仓|新开|(?:次日|明日|明天)预案"
+PAST = r"当日操作|今天操作|今日操作|昨日操作|昨天操作|实际操作|执行回看|盘中问题补充|大盘分析|当日热门板块|今日交易|今日复盘|今日总结|持仓计划|持仓处理|现有持仓|持仓|市场观察|市场复盘|风险提示|总结|复盘"
+HEADING = re.compile(r"^\s*(?:#{1,6}\s*)?(?:[-•●]\s*)?(?:[一二三四五六七八九十\d]+[、.）)]\s*)?(?:\*\*)?[【\[]?(?P<title>" + FUTURE + "|" + PAST + r")[】\]]?(?:\*\*)?\s*(?:[（(][^）)\r\n]*[）)]\s*)?(?:[：:]\s*|$)")
 PREFIX = re.compile(r"^\s*(?:[-•●]\s*|\d+[、.）)]\s*|[一二三四五六七八九十]+[、）)]\s*)?")
 EXPLICIT_CODE = re.compile(r"(?<![a-zA-Z0-9])((?:sh|sz|bj)\d{6})(?!\d)", re.I | re.ASCII)
 STOCK_NAME = re.compile(r"^[A-Za-z\u4e00-\u9fff*][A-Za-z0-9\u4e00-\u9fff*·\- ]{1,19}$")
 GENERIC = {"市场", "大盘", "指数", "上证指数", "创业板指数", "板块", "风险", "注意", "逻辑", "买入逻辑",
            "入场条件", "买入条件", "触发条件", "失效条件", "取消条件", "止损条件", "退出计划", "退出条件",
-           "卖出条件", "交易方式", "持有周期", "仓位", "计划仓位", "观察", "明日观察", "明日计划", "新开", "新开仓"}
+           "卖出条件", "交易方式", "持有周期", "仓位", "计划仓位", "观察", "明日观察", "明日计划", "新开", "新开仓",
+           "原计划", "实际操作", "执行回看", "交易", "准备怎么做", "算力", "国产算力", "芯片", "半导体",
+           "机器人", "鸿蒙", "银行", "消费", "人工智能", "新能源", "医药", "持仓"}
 FIELD_LABELS = {
     "板块": "sector", "买入逻辑": "thesis", "逻辑": "thesis", "交易方式": "setup",
     "入场条件": "entry_trigger", "买入条件": "entry_trigger", "触发条件": "entry_trigger",
@@ -125,6 +127,43 @@ def _candidate(name, symbol, body, source_quote, start, end):
     return result
 
 
+def _identities(head, names, codes):
+    """A grouped label is a draft for each name, never an inferred code."""
+    labels = re.split(r"[、，,]", head)
+    items = [_identity(label, names, codes) for label in labels]
+    return items if items and all(items) else []
+
+
+def _logical_lines(text, names, codes):
+    """Join an empty stock label to its indented body without rewriting text."""
+    lines = list(re.finditer(r"[^\r\n]+", text))
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        start, end = line.span()
+        raw = line.group()
+        label = PREFIX.sub("", raw, count=1)
+        parts = re.split(r"[：:]", label, maxsplit=1)
+        if (not HEADING.match(raw) and len(parts) == 2 and not parts[1].strip()
+                and _identities(parts[0], names, codes)):
+            indent = len(raw) - len(raw.lstrip())
+            following = index + 1
+            while following < len(lines):
+                next_raw = lines[following].group()
+                if not next_raw.strip():
+                    following += 1
+                    continue
+                next_indent = len(next_raw) - len(next_raw.lstrip())
+                if next_indent <= indent or HEADING.match(next_raw):
+                    break
+                end = lines[following].end()
+                following += 1
+            if following > index + 1:
+                index = following - 1
+        yield start, end, text[start:end]
+        index += 1
+
+
 def extract_plan(text, watchlist=None):
     """Extract only explicitly marked future/new-entry sections as review drafts.
 
@@ -140,17 +179,16 @@ def extract_plan(text, watchlist=None):
     active = False
     saw_future = False
     identities = set()
-    for line in re.finditer(r"[^\r\n]+", text):
-        line_start, line_end = line.span()
-        if not line.group().strip():
+    for line_start, line_end, line_text in _logical_lines(text, names, codes):
+        if not line_text.strip():
             continue
-        heading = HEADING.match(line.group())
+        heading = HEADING.match(line_text)
         if heading:
             active = re.fullmatch(FUTURE, heading.group("title")) is not None
             saw_future = saw_future or active
             line_start += heading.end()
             if not active:
-                observations.append(line.group().strip())
+                observations.append(line_text.strip())
                 continue
         if not active:
             observations.append(text[line_start:line_end].strip())
@@ -166,12 +204,16 @@ def extract_plan(text, watchlist=None):
             nested = HEADING.match(text[line_start:line_end])
         if not active:
             continue
-        # Semicolons divide stock plans, except when followed by a field label.
+        # A semicolon starts a new draft only before another stock-label colon;
+        # it does not break an ordinary conditional clause or explicit field.
         content = text[line_start:line_end]
         boundaries = [0]
         for divider in re.finditer(r"[；;]", content):
             following = content[divider.end():].lstrip()
-            if not any(re.match(re.escape(label) + r"\s*[：:]", following) for label in FIELD_LABELS):
+            following = PREFIX.sub("", following, count=1)
+            next_parts = re.split(r"[：:]", following, maxsplit=1)
+            if (len(next_parts) == 2 and _identities(next_parts[0], names, codes)
+                    and next_parts[0] not in FIELD_LABELS):
                 boundaries.append(divider.end())
         boundaries.append(len(content) + 1)
         for left, right in zip(boundaries, boundaries[1:]):
@@ -185,9 +227,9 @@ def extract_plan(text, watchlist=None):
             if not segment.strip():
                 continue
             parts = re.split(r"[：:]", segment, maxsplit=1)
-            identity, body = None, ""
+            found, body = [], ""
             if len(parts) == 2:
-                identity = _identity(parts[0], names, codes)
+                found = _identities(parts[0], names, codes)
                 body = parts[1].strip()
             else:
                 # Without a colon, only a unique, known watchlist name at the
@@ -196,25 +238,29 @@ def extract_plan(text, watchlist=None):
                     if segment.startswith(known) and len(names[known]) == 1:
                         rest = segment[len(known):]
                         if rest and rest[0] in " ，,：:（(":
-                            identity = known, next(iter(names[known]))
+                            found = [(known, next(iter(names[known])))]
                             body = rest.strip(" ，,：:")
                             break
             past = bool(re.search(r"(?:今天|今日|昨天|昨日).{0,12}(?:买入|卖出|清仓|加仓|减仓|操作)", body))
-            future_in_body = bool(re.search(r"明日|明天|后续|新开|计划(?:买入|开仓)", body))
+            future_in_body = bool(re.search(r"次日|明日|明天|后续|新开|计划(?:买入|开仓)", body))
             selling = bool(re.match(r"(?:(?:明日|明天|后续|计划|准备)\s*)?(?:逢高|择机)?(?:卖出|清仓|减仓|卖掉|止盈)", body))
-            if not identity or not body or (past and not future_in_body) or selling:
+            if not found or not body or (past and not future_in_body) or selling:
                 observations.append(segment)
                 continue
-            name, symbol = identity
-            key = symbol or name
-            if key in identities:
-                observations.append(segment)
-                warnings.append(f"{name or symbol} 存在多段计划，已保留首条，其余原句留在观察记录，请人工合并。")
-                continue
-            identities.add(key)
-            candidates.append(_candidate(name, symbol, body, segment, start, end))
-            if not symbol:
-                warnings.append(f"“{name}”尚未确定股票代码，请用名称查询或手工补充后再保存。")
+            for name, symbol in found:
+                key = symbol or name
+                if key in identities:
+                    observations.append(segment)
+                    warnings.append(f"{name or symbol} 存在多段计划，已保留首条，其余原句留在观察记录，请人工合并。")
+                    continue
+                identities.add(key)
+                candidates.append(_candidate(name, symbol, body, segment, start, end))
+                if not symbol:
+                    warnings.append(f"“{name}”尚未确定股票代码，请用名称查询或手工补充后再保存。")
+                if len(found) > 1:
+                    warnings.append("同一原句列出多个名称，已分别保留原句；共享条件需逐只确认，未推断个股优先顺序。")
+                if len(candidates) >= 50:
+                    break
             if len(candidates) >= 50:
                 warnings.append("已达到 50 个草稿上限，请分段整理剩余文本。")
                 break

@@ -15,7 +15,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http:\/\/127\.0\.0\.1:\d+)/);if(match)return match[1];if(server.exitCode!==null)throw Error(log);await sleep(100);}throw Error('Test server did not start: '+log);}
 
 (async()=>{
- let browser;let page;const checks=[];const errors=[];
+ let browser;let page;const checks=[];const errors=[];const advisorWrites=[];
  try{
   const base=await ready();
   const channel=process.env.STOCKREVIEW_BROWSER_CHANNEL||'chrome';
@@ -25,16 +25,24 @@ async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http
   page.on('console',message=>{if(message.type()==='error')errors.push(message.text());});
   page.on('dialog',dialog=>dialog.accept());
   page.setDefaultTimeout(12000);
+  await page.route('**/api/advisor/**',async route=>{if(route.request().method()!=='GET'){advisorWrites.push(route.request().method()+' '+new URL(route.request().url()).pathname);return route.abort('blockedbyclient');}return route.continue();});
   async function nav(name){await page.getByRole('link',{name:new RegExp(name)}).click();await page.getByRole('heading',{name,exact:true}).waitFor();}
   async function clickSave(name,urlPart){const response=page.waitForResponse(r=>r.url().includes(urlPart)&&['POST','PUT'].includes(r.request().method()));await page.getByRole('button',{name,exact:true}).click();const r=await response;const body=await r.json();assert.ok(r.ok(),JSON.stringify(body));return body;}
   await page.goto(base,{waitUntil:'networkidle'});
-  await page.getByRole('heading',{name:'盘前工作台',exact:true}).waitFor();
+  await page.getByRole('heading',{name:'复盘建议',exact:true}).waitFor();
+  await page.getByRole('tab',{name:'复盘建议',exact:true}).waitFor();
+  await page.getByLabel('粘贴你的复盘',{exact:true}).fill('仅用于页面切换验收的合成文本，不调用模型。');
+  await page.getByRole('tab',{name:'买入前问一下',exact:true}).click();
+  await page.getByLabel('现在想买什么，犹豫在哪里？',{exact:true}).fill('仅验证表单保留，不提交买入问题。');
+  await page.getByRole('tab',{name:'复盘建议',exact:true}).click();
+  assert.equal(await page.getByLabel('粘贴你的复盘',{exact:true}).inputValue(),'仅用于页面切换验收的合成文本，不调用模型。');
+  checks.push('advisor is default; modes preserve draft without model request');
   await nav('研究与设置');
   await page.getByLabel(/^最大持仓数量/).fill('4');await page.getByLabel(/^最大总仓位/).fill('60');await page.getByLabel(/^最大单日亏损/).fill('2');
   await clickSave('保存风险边界','/api/settings/profile');checks.push('risk settings persisted');
   await page.getByLabel(/^代码，名称，板块/).fill('sh600000,浦发银行,银行');
   await clickSave('保存自选','/api/watchlist');
-  await nav('盘前工作台');
+  await nav('详细计划');
   await page.getByLabel('市场阶段',{exact:true}).selectOption('震荡');
   await page.getByLabel(/^今日账户涨跌幅/).fill('0');
   await page.getByLabel('当日复盘',{exact:true}).fill('今天操作：测试记录，不生成新开仓。\n明日计划\n新开：\n浦发银行：观察低吸，等待条件确认。');
@@ -68,7 +76,7 @@ async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http
   await page.getByLabel(/新增信息/).fill('与原计划相比，测试条件已更新。');
   await clickSave('保存核验记录','/checkpoint');checks.push('intraday checkpoint saved');
   await page.screenshot({path:path.join(output,'intraday.png'),fullPage:true});
-  await nav('盘前工作台');
+  await nav('详细计划');
   await page.getByLabel('入场触发条件',{exact:true}).fill('人工观察条件A已修改，必须重新确认');
   await clickSave('保存复盘','/api/reviews');
   await nav('盘中核验');
@@ -102,10 +110,11 @@ async function ready(){for(let i=0;i<100;i++){const match=log.match(/READY (http
   await page.screenshot({path:path.join(output,'research.png'),fullPage:true});
   const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'复盘记录',exact:true}).click();const download=await downloadPromise;await download.saveAs(path.join(output,'export.json'));assert.ok(JSON.parse(fs.readFileSync(path.join(output,'export.json'),'utf8')).items.length===1);checks.push('export actual records');
   await page.setViewportSize({width:390,height:844});
-  for(const name of ['盘前工作台','盘中核验','经验与原文','复盘与统计','研究与设置']){
+  for(const name of ['复盘建议','详细计划','盘中核验','经验与原文','复盘与统计','研究与设置']){
     await nav(name);const widths=await page.evaluate(()=>({body:document.documentElement.scrollWidth,viewport:innerWidth}));assert.ok(widths.body<=widths.viewport+1,`${name} overflows: ${JSON.stringify(widths)}`);
   }
-  await page.screenshot({path:path.join(output,'mobile.png'),fullPage:true});checks.push('five pages mobile no horizontal overflow');
+  await page.screenshot({path:path.join(output,'mobile.png'),fullPage:true});checks.push('six pages mobile no horizontal overflow');
+  assert.deepEqual(advisorWrites,[]);checks.push('advisor never starts model or changes consent during regression');
   assert.deepEqual(errors,[]);
   fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({ok:true,checks,errors},null,2));
   console.log(JSON.stringify({ok:true,checks,output},null,2));

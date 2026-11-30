@@ -33,5 +33,5 @@ $env:PYTHONIOENCODING = 'utf-8'
 $arguments = @((Join-Path $projectDir 'run.py'), '--port', $Port)
 if (-not $NoBrowser) { $arguments += '--open' }
 Write-Host "StockReview：$appUrl"
-Write-Host '保持此窗口开启即可使用；Ctrl+C 停止服务。数据只保存在本机。'
+Write-Host '保持此窗口开启即可使用；Ctrl+C 停止服务。记录保存在本机；已授权的建议生成会经本机 Codex 向 OpenAI 发送本次输入、相关行情和少量历史摘录。'
 & $projectPython @arguments

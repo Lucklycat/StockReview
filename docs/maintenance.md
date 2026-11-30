@@ -47,4 +47,8 @@
 
 ## 后续扩展位置
 
-`knowledge.py` 管导入和证据；`planning.py` 管显式文本整理；`decisions.py` 管条件核对；`market.py` 管外部行情；`research.py` 管描述统计；`server.py` 管本机 API。未来增加模型服务时，需明确数据传输范围、引用校验、超时回退及模型建议与硬约束的优先级，不能悄悄把私人复盘发到外部。
+`knowledge.py` 管导入和证据；`planning.py` 管显式文本整理；`decisions.py` 管条件核对；`market.py` 与 `market_context.py` 管报价和时点行情；`research.py` 管描述统计；`server.py` 管本机 API。
+
+`advisor_context.py` 选取身份与少量正反证据；`advisor_model.py` 调用已登录 Codex 并核验引用；`advisor.py` 保存输入、任务和报告。只有明确授权后才发送本次输入、精选行情及历史摘录。失败显示原因，不能用本地规则冒充模型建议。纯行情推断不强行引用无关文章；历史判断仍须可追溯。
+
+`data/historical-context-packs.json` 可保存核验过的情境摘录，引用必须仍能匹配原文与内容哈希；无可用包时回到通用检索。`settings.advisor_comparison_groups` 保存用户指定的候选组，只有提问命中成员才补入比较，不代表全市场排名。模型、提示或检索策略变化后，重跑固定时点案例并比对主张与原始输入。

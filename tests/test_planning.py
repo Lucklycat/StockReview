@@ -81,6 +81,47 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             planning.extract_plan({"text":"wrong type"})
 
+    def test_nested_next_day_grouped_labels_keep_exact_multiline_source(self):
+        text = """当日操作
+- 原计划：
+  - 昨日股份：等待反弹。
+- 实际操作（标的、买入或卖出）：
+  - 昨日股份：已经买入。
+- 执行回看（执行偏差）：
+  - 新开，铺得太快。
+次日操作计划
+- 准备怎么做：
+  - 等待市场分歧。
+- 交易：
+  - 持仓：
+    - 持有股份：如果转弱，卖出。
+  - 新开：
+    - 算力：等待板块确认。
+      - 测试甲、测试乙：
+        - 等待回踩；如果直接高开，原计划不再适用。
+      - 测试丙：
+        - 等待主动走强。
+    - 鸿蒙：观察强度。
+      - 测试丁，等待承接确认。
+盘中问题补充
+测试戊：已经追高。
+"""
+        result = planning.extract_plan(text, [{"name":"测试丁","symbol":"sz000001"}])
+        self.assertEqual([x["name"] for x in result["candidates"]], ["测试甲","测试乙","测试丙","测试丁"])
+        for item in result["candidates"]:
+            span = item["source_span"]
+            self.assertEqual(text[span["start"]:span["end"]], item["source_quote"])
+            self.assertTrue(item["needs_confirmation"])
+        self.assertIn("如果直接高开", result["candidates"][0]["plan_text"])
+        self.assertEqual(result["candidates"][0]["source_quote"], result["candidates"][1]["source_quote"])
+        self.assertEqual(result["candidates"][0]["symbol"], "")
+
+    def test_indented_past_actions_under_future_header_stay_observations(self):
+        text = "次日计划：\n- 实际操作（已成交）：\n  - 测试甲：今天买入。\n- 新开：\n  - 测试乙：\n    - 今天买入了，已经成交。\n  - 测试丙：\n    - 明天等确认；没有确认就不买。"
+        result = planning.extract_plan(text)
+        self.assertEqual([x["name"] for x in result["candidates"]], ["测试丙"])
+        self.assertIn("没有确认就不买", result["candidates"][0]["plan_text"])
+
 
 class SymbolSearchTests(unittest.TestCase):
     def setUp(self):
