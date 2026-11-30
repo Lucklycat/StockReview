@@ -24,8 +24,8 @@ const report={id:'synthetic-report',title:'合成验收 · 持仓与计划复核
 const quote=(status='live')=>({symbol:'sh600000',name:'合成证券 1',price:10.12,change_pct:1.2,market_time:'2026-11-30T10:00:03+08:00',received_at:'2026-11-30T10:00:04+08:00',source:'合成行情接口',cached:false,status});
 const event=id=>({id,symbol:'sh600000',name:'合成证券 1',kind:'quick_move',title:`合成变化 ${id}`,message:'仅用于验证关键变化提示，不代表真实行情。',severity:'warning',observed_at:'2026-11-30T10:00:03+08:00',source:'price_observation',metrics:{delta_pct:1.2}});
 const initial=()=>({session_id:null,running:false,status:'stopped',config:{symbols:['sh600000'],review_id:'',auto_advice:true},watchlist:copy(watchlist),quotes:[],events:[],new_event_ids:[],advisor_job:null,latest_report:null,last_checked_at:null,next_poll_ms:3000,warning:'',pending_reassessment:false});
-let snapshot=initial(),consent=true,startFailure=false,tickBehavior=null,startBehavior=null;
-const counts={start:0,tick:0,stop:0,watch:0,model:0,consent:0};
+let snapshot=initial(),consent=true,startFailure=false,tickBehavior=null,startBehavior=null,removeBehavior=null,watchBehavior=null,reviewBehavior=null,watchlistVersion=1;
+const counts={start:0,tick:0,stop:0,watch:0,remove:0,watchSave:0,model:0,consent:0};
 const requests=[],errors=[],checks=[];let inTick=0,maxTick=0;
 async function routeApi(route){
   const request=route.request(),url=new URL(request.url()),name=url.pathname,method=request.method();
@@ -34,7 +34,7 @@ async function routeApi(route){
   if(method!=='GET')assert.equal(request.headers()['x-stockreview-token'],'synthetic-token');
   if(name==='/api/bootstrap')return respond({token:'synthetic-token',app:{version:'TEST'},profile:{},reviews:[review],rules:[],stats:{}});
   if(name==='/api/reviews')return respond({items:[review]});
-  if(name==='/api/reviews/synthetic-review')return respond(review);
+  if(name==='/api/reviews/synthetic-review'){if(reviewBehavior){const behavior=reviewBehavior;reviewBehavior=null;return behavior(respond);}return respond(review);}
   if(name==='/api/advisor/status')return respond({available:true,consent,engine:'codex'});
   if(name==='/api/advisor/reports')return respond({items:[]});
   if(name==='/api/creed/latest')return respond({report:null,today:'2026-11-30',generated_today:false});
@@ -42,8 +42,19 @@ async function routeApi(route){
   if(name==='/api/advisor/consent'){counts.consent++;return respond({error:'Unexpected consent request'},500);}
   if(name==='/api/articles/synthetic-article')return respond({id:'synthetic-article',title:'合成原文：计划与失效',content_hash:'synthetic-hash',source:'合成验收',body:'原计划需要明确失效条件。',images:[]});
   if(name==='/api/monitor'&&method==='GET')return respond(snapshot);
+  if(name==='/api/research/studies')return respond({items:[]});
+  if(name==='/api/watchlist'&&method==='GET')return respond({items:snapshot.watchlist,version:watchlistVersion});
+  if(name==='/api/watchlist'&&method==='PUT'){
+    counts.watchSave++;if(body.expected_version!==watchlistVersion)return respond({error:'合成自选版本冲突，请重新读取后再保存'},409);
+    watchlistVersion++;snapshot={...snapshot,watchlist:body.items};return respond({items:snapshot.watchlist,version:watchlistVersion});
+  }
   if(name==='/api/monitor/watch'){
-    counts.watch++;const item={symbol:body.symbol,name:'核验后的合成证券'};snapshot.watchlist.push(item);return respond({item,items:snapshot.watchlist});
+    counts.watch++;if(watchBehavior){const behavior=watchBehavior;watchBehavior=null;return behavior(respond,body);}const item={symbol:body.symbol,name:'核验后的合成证券'};snapshot.watchlist.push(item);watchlistVersion++;return respond({item,items:snapshot.watchlist});
+  }
+  if(name==='/api/monitor/watch/remove'){
+    counts.remove++;if(removeBehavior){const behavior=removeBehavior;removeBehavior=null;return behavior(respond,body);}
+    if(snapshot.running)return respond({error:'请先停止盯盘再删除关注'},409);
+    watchlistVersion++;snapshot={...snapshot,watchlist:snapshot.watchlist.filter(item=>item.symbol!==body.symbol),config:{...snapshot.config,symbols:(snapshot.config.symbols||[]).filter(symbol=>symbol!==body.symbol)}};return respond(snapshot);
   }
   if(name==='/api/monitor/start'){
     counts.start++;if(startFailure){startFailure=false;return respond({error:'合成启动失败'},500);}
@@ -135,6 +146,34 @@ async function prepare(page){
     checks.push('leaving while start is pending stops the returned session and never begins polling');
     consent=false;const second=await browser.newPage({viewport:{width:390,height:844},timezoneId:'Asia/Shanghai'});await prepare(second);await second.goto(base+'/#monitor');await second.getByText(/尚未授权模型读取精选上下文/).waitFor();assert.equal(counts.consent,0);await second.close();
     checks.push('missing authorization explained without silently granting it or blocking quote-only use');
+    // Removal uses a fresh synthetic view; no real watchlist or review is touched.
+    consent=true;snapshot={...initial(),watchlist:copy(watchlist.slice(0,2)),config:{symbols:['sh600000','sh600001'],review_id:review.id,auto_advice:false}};
+    const deletion=await browser.newPage({viewport:{width:390,height:844},timezoneId:'Asia/Shanghai'});await prepare(deletion);await deletion.goto(base+'/#monitor');await deletion.getByLabel('关注 合成证券 1',{exact:true}).waitFor();
+    const deletionNav=async name=>{await deletion.getByRole('link',{name:new RegExp(name)}).click();await deletion.getByRole('heading',{name,exact:true}).waitFor();};
+    await deletionNav('研究与设置');await deletion.getByLabel('代码，名称，板块',{exact:true}).waitFor();assert.ok((await deletion.getByLabel('代码，名称，板块',{exact:true}).inputValue()).includes('sh600000'));await deletionNav('自动盯盘');await deletion.getByLabel('关注 合成证券 1',{exact:true}).waitFor();
+    const row=symbol=>deletion.locator(`[data-watch-symbol="${symbol}"]`);
+    const remove=symbol=>row(symbol).getByRole('button',{name:/^删除关注 /});
+    const deletionStart=()=>deletion.locator('#monitor-start');
+    let rejectRemove;removeBehavior=respond=>new Promise(resolve=>{rejectRemove=async()=>{await respond({error:'合成删除失败'},500);resolve();};});
+    const beforeRemove=counts.remove;await remove('sh600000').click();await until(()=>Boolean(rejectRemove),'pending failed removal');assert.equal(await row('sh600000').count(),1);assert.equal(await row('sh600000').locator('input').isChecked(),true);assert.equal(await deletionStart().isDisabled(),true);assert.equal(await deletion.getByRole('button',{name:'核验并添加',exact:true}).isDisabled(),true);assert.equal(await deletion.getByRole('button',{name:'载入持仓与候选',exact:true}).isDisabled(),true);assert.equal(await remove('sh600001').isDisabled(),true);
+    await deletion.evaluate(()=>{document.querySelector('[data-watch-symbol="sh600000"] .monitor-remove').click();document.querySelector('#monitor-start').click();});assert.equal(counts.remove,beforeRemove+1);await rejectRemove();await deletion.locator('.toast.error').filter({hasText:'合成删除失败'}).waitFor();assert.equal(await row('sh600000').locator('input').isChecked(),true);assert.equal(await row('sh600000').count(),1);assert.equal(await deletionStart().isEnabled(),true);
+    checks.push('pending removal locks start/add/load/other deletes; duplicate click is inert; failure preserves row and checkbox');
+    removeBehavior=respond=>respond({error:'另一页面仍在盯盘，先停止后删除'},409);await remove('sh600000').click();await deletion.locator('.toast.error').filter({hasText:'另一页面仍在盯盘，先停止后删除'}).waitFor();assert.equal(await row('sh600000').locator('input').isChecked(),true);
+    await remove('sh600000').click();await until(async()=>await row('sh600000').count()===0,'successful delete');assert.equal(snapshot.watchlist.some(item=>item.symbol==='sh600000'),false);assert.equal(snapshot.config.symbols.includes('sh600000'),false);
+    await deletionNav('研究与设置');const watchText=deletion.getByLabel('代码，名称，板块',{exact:true});await watchText.waitFor();assert.equal((await watchText.inputValue()).includes('sh600000'),false);const readVersion=watchlistVersion;const staleText=(await watchText.inputValue())+'\nsh600000,不应复活的旧记录,';await watchText.fill(staleText);watchlistVersion++;await deletion.getByRole('button',{name:'保存自选',exact:true}).click();await deletion.locator('.toast.error').filter({hasText:'合成自选版本冲突'}).waitFor();assert.equal(requests.findLast(request=>request.name==='/api/watchlist'&&request.method==='PUT').body.expected_version,readVersion);assert.equal(await watchText.inputValue(),staleText);assert.equal(snapshot.watchlist.some(item=>item.symbol==='sh600000'),false);
+    await deletionNav('自动盯盘');await deletion.getByLabel('关注 合成证券 2',{exact:true}).waitFor();await deletionNav('研究与设置');await watchText.waitFor();const beforeSaveVersion=watchlistVersion;for(let save=0;save<2;save++){const done=deletion.waitForResponse(response=>response.url().endsWith('/api/watchlist')&&response.request().method()==='PUT');await deletion.getByRole('button',{name:'保存自选',exact:true}).click();assert.equal((await done).status(),200);await until(()=>deletion.getByRole('button',{name:'保存自选',exact:true}).isEnabled(),'save unlocked');}assert.equal(watchlistVersion,beforeSaveVersion+2);assert.equal(requests.findLast(request=>request.name==='/api/watchlist'&&request.method==='PUT').body.expected_version,beforeSaveVersion+1);
+    checks.push('settings re-reads after deletion; stale-version save is rejected without clearing textarea or resurrecting rows; successful save advances version');
+    await deletionNav('自动盯盘');await deletion.reload();await deletion.getByLabel('关注 合成证券 2',{exact:true}).waitFor();assert.equal(await row('sh600000').count(),0);assert.equal(await row('sh600001').locator('input').isChecked(),true);
+    checks.push('409 preserves selection; successful removal persists through reload and removes configured selection');
+    await deletion.getByRole('button',{name:'载入持仓与候选',exact:true}).click();await deletion.getByLabel('关注 合成持仓',{exact:true}).waitFor();await remove('sz000001').click();await until(async()=>await row('sz000001').count()===0,'remove review-derived row');await deletion.getByRole('button',{name:'刷新状态',exact:true}).click();assert.equal(await row('sz000001').count(),0);assert.equal(review.holdings[0].symbol,'sz000001');await deletion.getByRole('button',{name:'载入持仓与候选',exact:true}).click();await deletion.getByLabel('关注 合成持仓',{exact:true}).waitFor();
+    checks.push('review-derived row is removed locally, stays absent on refresh, and returns only after explicit review load');
+    await deletionStart().click();await deletion.getByText('正在检查报价',{exact:true}).waitFor();await deletion.locator('.monitor-config-details>summary').click();assert.equal(await remove('sh600001').isDisabled(),true);const runningRemoves=counts.remove;await deletion.evaluate(()=>document.querySelector('[data-watch-symbol="sh600001"] .monitor-remove').click());assert.equal(counts.remove,runningRemoves);await deletion.getByRole('button',{name:'停止盯盘',exact:true}).click();await until(()=>remove('sh600001').isEnabled(),'stop unlocks removal');
+    await remove('sh600001').click();await until(async()=>await row('sh600001').count()===0,'delete saved last row');await remove('sz000001').click();await deletion.getByText('还没有关注证券',{exact:true}).waitFor();assert.equal(await deletionStart().isDisabled(),true);assert.equal(await deletion.getByRole('button',{name:'核验并添加',exact:true}).isEnabled(),true);await deletion.reload();await deletion.getByText('还没有关注证券',{exact:true}).waitFor();assert.equal(await deletionStart().isDisabled(),true);
+    checks.push('running disables removal; deleting all rows persists an empty list and disables start while add remains available');
+    let releaseAdd;watchBehavior=(respond,body)=>new Promise(resolve=>{releaseAdd=async()=>{const item={symbol:body.symbol,name:'核验后的合成证券'};snapshot.watchlist.push(item);await respond({item,items:snapshot.watchlist});resolve();};});await deletion.getByLabel('按代码添加关注',{exact:true}).fill('430001');await deletion.getByRole('button',{name:'核验并添加',exact:true}).click();await until(()=>Boolean(releaseAdd),'delayed add');assert.equal(await deletionStart().isDisabled(),true);assert.equal(await deletion.getByRole('button',{name:'载入持仓与候选',exact:true}).isDisabled(),true);await releaseAdd();await deletion.getByLabel('关注 核验后的合成证券',{exact:true}).waitFor();assert.equal(await deletionStart().isEnabled(),true);
+    let releaseReview;reviewBehavior=respond=>new Promise(resolve=>{releaseReview=async()=>{await respond(review);resolve();};});await deletion.getByRole('button',{name:'载入持仓与候选',exact:true}).click();await until(()=>Boolean(releaseReview),'delayed review load');assert.equal(await remove('bj430001').isDisabled(),true);assert.equal(await deletionStart().isDisabled(),true);assert.equal(await deletion.getByRole('button',{name:'核验并添加',exact:true}).isDisabled(),true);await releaseReview();await deletion.getByLabel('关注 合成持仓',{exact:true}).waitFor();assert.equal(await remove('bj430001').isEnabled(),true);assert.ok(await deletion.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await deletion.evaluate(()=>{document.activeElement?.blur();window.scrollTo(0,0);});await deletion.screenshot({path:path.join(output,'monitor-remove-mobile.png'),fullPage:true});
+    assert.equal(requests.some(request=>request.name.startsWith('/api/reviews/')&&request.method!=='GET'),false);await deletion.close();
+    checks.push('adding to an empty list works; add and review load share the edit lock; original review never written; mobile delete layout fits');
     assert.equal(maxTick,1);assert.deepEqual(errors,[]);assert.equal(counts.consent,0);
     fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({ok:true,checks,counts,errors},null,2));console.log(JSON.stringify({ok:true,checks,counts,output},null,2));
   }catch(error){

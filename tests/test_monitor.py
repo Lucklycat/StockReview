@@ -147,7 +147,42 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.client.calls,[])
         self.assertEqual(len(self.monitor.add_watch('sz000001')['items']),2)
         with self.assertRaises(ValueError):self.monitor.add_watch('bad')
+    def test_remove_watch_persists_without_touching_review_or_other_symbols(self):
+        rows=[{'symbol':'sh600000','name':'待移除'},{'symbol':'sz000001','name':'保留','sector':'原板块'}]
+        self.app.put('settings','watchlist',{'items':rows,'note':'保留设置'})
+        original=self.app.put('reviews','original',{'holdings':[rows[0]],'candidates':[rows[1]],'journal_text':'原复盘不可修改'})
+        sid=self.monitor.start({'symbols':['sh600000','sz000001'],'review_id':'original','auto_advice':True})['session_id']
+        self.monitor.tick(sid);self.monitor.stop(sid)
+        calls=len(self.client.calls)
+        result=self.monitor.remove_watch('sh600000')
+        self.assertEqual(result['watchlist'],[rows[1]])
+        self.assertEqual(result['config']['symbols'],['sz000001'])
+        self.assertEqual([q['symbol'] for q in result['quotes']],['sz000001'])
+        self.assertEqual(self.app.get('settings','watchlist')['note'],'保留设置')
+        self.assertEqual(self.app.get('reviews','original'),original)
+        self.assertEqual(len(self.client.calls),calls)
+        self.advisor.complete('job1');self.assertIsNone(self.monitor.status()['latest_report'])
+        reloaded=MonitorService(self.app,client=self.client)
+        self.assertEqual(reloaded.status()['config']['symbols'],['sz000001'])
+        stored=self.app.get('settings','watchlist')
+        self.monitor.remove_watch('sh600000')
+        self.assertEqual(self.app.get('settings','watchlist'),stored)
+        result=self.monitor.remove_watch('sz000001')
+        self.assertEqual(result['watchlist'],[]);self.assertEqual(result['config']['symbols'],[])
+        self.monitor.add_watch('sh600000')
+        self.assertEqual(len(self.monitor.status()['watchlist']),1)
+    def test_remove_running_or_invalid_symbol_cannot_modify_watchlist(self):
+        self.monitor.add_watch('sh600000')
+        sid=self.start();before=self.app.get('settings','watchlist')
+        with self.assertRaisesRegex(ValueError,'先停止'):self.monitor.remove_watch('sh600000')
+        self.assertEqual(self.app.get('settings','watchlist'),before)
+        self.assertEqual(self.monitor.config['symbols'],['sh600000'])
+        self.monitor.stop(sid)
+        with self.assertRaises(ValueError):self.monitor.remove_watch('bad')
+        self.assertEqual(self.app.get('settings','watchlist'),before)
     def test_http_mutations_require_existing_local_token(self):
+        self.monitor.add_watch('sh600000')
+        prior_watch=self.app.get('settings','watchlist')
         thread=threading.Thread(target=self.server.serve_forever,daemon=True);thread.start()
         base=f'http://127.0.0.1:{self.server.server_port}'
         try:
@@ -161,6 +196,25 @@ class MonitorTests(unittest.TestCase):
                 headers={'Content-Type':'application/json','X-StockReview-Token':self.app.token})
             with self.assertRaises(HTTPError) as conflict:urlopen(stale)
             self.assertEqual(conflict.exception.code,409)
+            remove=Request(base+'/api/monitor/watch/remove',data=b'{"symbol":"sh600000"}',headers={'Content-Type':'application/json'})
+            with self.assertRaises(HTTPError) as forbidden:urlopen(remove)
+            self.assertEqual(forbidden.exception.code,403)
+            remove.add_header('X-StockReview-Token',self.app.token)
+            with self.assertRaises(HTTPError) as running:urlopen(remove)
+            self.assertEqual(running.exception.code,409)
+            self.monitor.stop(self.monitor.session_id)
+            self.assertEqual(json.load(urlopen(remove))['config']['symbols'],[])
+            outdated=Request(base+'/api/watchlist',method='PUT',
+                data=json.dumps({'items':prior_watch['items'],'expected_version':prior_watch['version']}).encode(),
+                headers={'Content-Type':'application/json','X-StockReview-Token':self.app.token})
+            with self.assertRaises(HTTPError) as old_settings:urlopen(outdated)
+            self.assertEqual(old_settings.exception.code,409)
+            self.assertEqual(self.app.get('settings','watchlist')['items'],[])
+            legacy=Request(base+'/api/watchlist',method='PUT',data=json.dumps({'items':prior_watch['items']}).encode(),
+                headers={'Content-Type':'application/json','X-StockReview-Token':self.app.token})
+            with self.assertRaises(HTTPError) as old_client:urlopen(legacy)
+            self.assertEqual(old_client.exception.code,409)
+            self.assertEqual(self.app.get('settings','watchlist')['items'],[])
         finally:self.server.shutdown();thread.join()
 
 

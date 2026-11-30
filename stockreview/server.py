@@ -205,6 +205,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/monitor/tick' and method=='POST':return self.json(app.monitor.tick(data.get('session_id')))
         if path=='/api/monitor/stop' and method=='POST':return self.json(app.monitor.stop(data.get('session_id')))
         if path=='/api/monitor/watch' and method=='POST':return self.json(app.monitor.add_watch(data.get('symbol')))
+        if path=='/api/monitor/watch/remove' and method=='POST':return self.json(app.monitor.remove_watch(data.get('symbol')))
         if path=='/api/creed/latest' and method=='GET':return self.json(app.advisor.latest_creed())
         if path=='/api/advisor/status' and method=='GET':
             return self.json(app.advisor.status())
@@ -285,6 +286,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload['paths']=[str(Path(p).expanduser().resolve()) for p in payload['paths'] if str(p).strip()]
                 if any(not Path(p).is_dir() for p in payload['paths']): raise ValueError('一个或多个资料目录不存在')
             else:
+                if 'expected_version' not in data and 'version' not in data:
+                    raise storage.ConflictError('自选编辑页版本过旧，请刷新页面后再保存，避免覆盖刚修改的名单')
                 if not isinstance(payload.get('items'),list) or len(payload['items'])>100: raise ValueError('自选列表格式错误')
                 for item in payload['items']:
                     item['symbol']=decisions.symbol(item.get('symbol'))

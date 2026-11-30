@@ -6,10 +6,11 @@
   const MAX_POLL = 60000;
   const MAX_SYMBOLS = 20;
   const soundPreference=()=>{try{return sessionStorage.getItem('stockreview.monitor.sound')!=='off';}catch{return true;}};
-  const state={snapshot:null,loading:false,error:'',selected:new Set(),derived:new Map(),reviewId:'',autoAdvice:true,sound:soundPreference(),soundError:'',pausedReason:'',localSession:null,active:false,starting:false,stopping:false,inflight:false,initialized:false,seen:new Set(),failures:0,nextPoll:MIN_POLL,renderedReport:null,newEventCount:0,advisorStatus:null};
+  const state={snapshot:null,loading:false,editing:false,error:'',selected:new Set(),derived:new Map(),reviewId:'',autoAdvice:true,sound:soundPreference(),soundError:'',pausedReason:'',localSession:null,active:false,starting:false,stopping:false,inflight:false,initialized:false,seen:new Set(),failures:0,nextPoll:MIN_POLL,renderedReport:null,newEventCount:0,advisorStatus:null};
   let ctx;
   let timer;
   let epoch=0;
+  let configVersion=0;
   let audioContext;
   const arr=value=>Array.isArray(value)?value:[];
   const text=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -45,9 +46,25 @@
     const next=Number(snapshot.next_poll_ms);
     state.nextPoll=Number.isFinite(next)?Math.max(MIN_POLL,Math.min(MAX_POLL,next)):MIN_POLL;
   }
+  const configurationLocked=()=>state.loading||state.editing||state.active||state.starting||state.stopping;
   function lockConfiguration(root) {
-    const locked=state.loading||state.active||state.starting||state.stopping;
-    root.querySelectorAll('input,select,textarea,button').forEach(input=>input.disabled=locked);
+    if(!root)return;
+    const locked=configurationLocked();
+    root.querySelectorAll('input,select,textarea,button').forEach(input=>input.disabled=locked||(state.snapshot?.running===true&&input.classList.contains('monitor-remove')));
+  }
+  async function editConfiguration(action) {
+    if(configurationLocked())return;
+    state.editing=true;configVersion++;
+    lockConfiguration(document.querySelector('#monitor-configuration'));paintRuntime();
+    try{return await action();}
+    finally{state.editing=false;configVersion++;draw();}
+  }
+  async function removeWatch(symbol) {
+    await editConfiguration(async()=>{
+      const result=await ctx.api('/api/monitor/watch/remove',{method:'POST',body:{symbol}});
+      adopt(result);state.selected.delete(symbol);state.derived.delete(symbol);
+      ctx.toast('已从关注列表删除。');
+    });
   }
   function updateSelectionLabel() {
     const node=document.querySelector('#monitor-selection-count');
@@ -64,7 +81,9 @@
         if(event.target.checked){if(state.selected.size>=MAX_SYMBOLS){event.target.checked=false;ctx.toast(`每批最多关注 ${MAX_SYMBOLS} 只，请先取消其他选择。`,'error');return;}state.selected.add(symbol);}else state.selected.delete(symbol);
         updateSelectionLabel();
       }});
-      return el('label',{class:'monitor-stock-choice'},check,el('span',{},el('strong',{},row.name||symbol),el('small',{},symbol,row.origin==='review'?' · 复盘记录':row.origin==='saved'?' · 已存配置':'')));
+      const remove=button('删除',()=>removeWatch(symbol),'ghost monitor-remove',true);
+      remove.setAttribute('aria-label',`删除关注 ${row.name||symbol}`);
+      return el('div',{class:'monitor-stock-choice','data-watch-symbol':symbol},el('label',{class:'monitor-stock-select'},check,el('span',{},el('strong',{},row.name||symbol),el('small',{},symbol,row.origin==='review'?' · 复盘记录':row.origin==='saved'?' · 已存配置':''))),remove);
     }));
     const review=field('关联复盘（可选）',state.reviewId,value=>state.reviewId=value,{type:'select',options:[{value:'',label:'不关联复盘'},...ctx.getReviews().map(item=>({value:item.id,label:ctx.reviewLabel(item)}))]});
     const configuration=el('div',{id:'monitor-configuration'},
@@ -74,11 +93,13 @@
       rows.some(row=>row.origin==='review')?el('p',{class:'muted-text'},'“复盘记录”的名称来自原记录；开始后以供应商返回的代码与名称核验。'):null,
       el('div',{class:'monitor-add-row'},field('按代码添加关注','',value=>addCode=value,{placeholder:'六位证券代码，或 sh / sz / bj 前缀'}),button('核验并添加',async()=>{
         const symbol=canonical(addCode);if(!symbol)throw new Error('请填写六位代码，或带 sh / sz / bj 前缀的代码。');
-        const result=await ctx.api('/api/monitor/watch',{method:'POST',body:{symbol}});
-        if(result.watchlist)adopt(result);else if(result.items)state.snapshot={...state.snapshot,watchlist:result.items};
-        else if(result.item){const rows=watchRows().filter(row=>row.origin==='watchlist'&&canonical(row.symbol)!==symbol);state.snapshot={...state.snapshot,watchlist:[...rows,result.item]};}
-        if(state.selected.size<MAX_SYMBOLS)state.selected.add(symbol);else ctx.toast('关注已添加；本批已满 20 只，请手动调整选择。');
-        draw();ctx.toast('代码与名称已核验并加入关注。');
+        await editConfiguration(async()=>{
+          const result=await ctx.api('/api/monitor/watch',{method:'POST',body:{symbol}});
+          if(result.watchlist)adopt(result);else if(result.items)state.snapshot={...state.snapshot,watchlist:result.items};
+          else if(result.item){const rows=watchRows().filter(row=>row.origin==='watchlist'&&canonical(row.symbol)!==symbol);state.snapshot={...state.snapshot,watchlist:[...rows,result.item]};}
+          if(state.selected.size<MAX_SYMBOLS)state.selected.add(symbol);else ctx.toast('关注已添加；本批已满 20 只，请手动调整选择。');
+          ctx.toast('代码与名称已核验并加入关注。');
+        });
       },'',true)),
       el('label',{class:'monitor-auto-choice'},el('input',{type:'checkbox','aria-label':'关键变化后自动生成建议',checked:state.autoAdvice,onchange:event=>{state.autoAdvice=event.target.checked;draw();}}),el('span',{},el('strong',{},'关键变化后自动生成建议'),el('small',{},'由服务端合并变化并控制间隔；报价刷新不会每次调用模型。'))),
       state.autoAdvice&&state.advisorStatus&&!hasConsent()?note(el('div',{},'尚未授权模型读取精选上下文。可以只看报价与事件；自动建议需要先完成用途授权。',button('前往建议页查看授权',()=>ctx.navigate('advice'),'ghost',true)),'warning'):null);
@@ -87,17 +108,20 @@
   }
   async function loadReview() {
     if(!state.reviewId)throw new Error('先选择一份已有复盘。');
-    const review=await ctx.api(`/api/reviews/${encodeURIComponent(state.reviewId)}`);
-    const rows=[...arr(review.holdings),...arr(review.candidates)].map(row=>({...row,symbol:canonical(row.symbol),origin:'review'})).filter(row=>row.symbol);
-    const selected=new Set([...state.selected,...rows.map(row=>row.symbol)]);
-    if(selected.size>MAX_SYMBOLS)throw new Error(`加入后共 ${selected.size} 只，超过 ${MAX_SYMBOLS} 只。请先减少本次选择。`);
-    rows.forEach(row=>state.derived.set(row.symbol,row));state.selected=selected;
-    draw();ctx.toast(rows.length?'已从复盘加入持仓与候选，尚未开始盯盘。':'这份复盘没有可载入的证券代码。');
+    await editConfiguration(async()=>{
+      const review=await ctx.api(`/api/reviews/${encodeURIComponent(state.reviewId)}`);
+      const rows=[...arr(review.holdings),...arr(review.candidates)].map(row=>({...row,symbol:canonical(row.symbol),origin:'review'})).filter(row=>row.symbol);
+      const selected=new Set([...state.selected,...rows.map(row=>row.symbol)]);
+      if(selected.size>MAX_SYMBOLS)throw new Error(`加入后共 ${selected.size} 只，超过 ${MAX_SYMBOLS} 只。请先减少本次选择。`);
+      rows.forEach(row=>state.derived.set(row.symbol,row));state.selected=selected;
+      ctx.toast(rows.length?'已从复盘加入持仓与候选，尚未开始盯盘。':'这份复盘没有可载入的证券代码。');
+    });
   }
   function statusDetails() {
     const status=state.snapshot?.status;
     if(state.starting)return ['正在建立本页会话','amber'];
     if(state.stopping)return ['正在停止','amber'];
+    if(state.editing)return ['正在更新关注配置','amber'];
     if(!state.active)return [state.pausedReason?'已暂停 · 需手动继续':'本页未开始','insufficient'];
     if(state.error)return ['连接异常 · 退避重试','amber'];
     const labels={closed:'休市 · 降频检查',market_closed:'休市 · 降频检查',stale:'报价过期',unavailable:'报价不可用',error:'数据异常',degraded:'部分行情异常',partial:'部分行情可用',live:'正在检查报价',running:'正在检查报价',ok:'正在检查报价'};
@@ -107,7 +131,7 @@
     const {el,tag,button,note}=ctx;
     const [label,style]=statusDetails();
     const start=button(state.active?'盯盘中':state.pausedReason?'继续盯盘':'开始盯盘',startMonitoring,'primary');start.id='monitor-start';
-    start.disabled=state.loading||state.starting||state.stopping||state.active||state.inflight||state.selected.size===0||state.selected.size>MAX_SYMBOLS;
+    start.disabled=state.loading||state.editing||state.starting||state.stopping||state.active||state.inflight||state.selected.size===0||state.selected.size>MAX_SYMBOLS;
     const stop=button('停止盯盘',()=>leave('你已停止盯盘；需要时可手动继续。'),'danger');stop.id='monitor-stop';stop.disabled=!state.active&&!state.starting;
     const sound=button(state.sound?'静音':'开启声音',async()=>{state.sound=!state.sound;setSoundPreference();if(state.sound)await unlockAudio();paintRuntime();},'',true);
     const trial=button('试听提示音',async()=>{await unlockAudio();playSound(true);paintRuntime();},'',true);
@@ -183,7 +207,10 @@
     if(state.renderedReport!==signature){const node=document.querySelector('#monitor-report');if(node)node.replaceChildren(reportView(report));state.renderedReport=signature;}
   }
   async function refreshState() {
-    const snapshot=await ctx.api('/api/monitor');adopt(snapshot,{initial:true});state.error='';draw();
+    if(state.editing)return;
+    const version=configVersion;const snapshot=await ctx.api('/api/monitor');
+    if(version!==configVersion||state.editing)return;
+    adopt(snapshot,{initial:true});state.error='';draw();
   }
   async function unlockAudio() {
     try{
@@ -219,7 +246,7 @@
     if(fresh.some(event=>!['info','debug','low'].includes(event.severity)))playSound();
   }
   async function startMonitoring() {
-    if(state.active||state.starting||state.stopping||state.inflight)return;
+    if(state.loading||state.editing||state.active||state.starting||state.stopping||state.inflight)return;
     if(!state.selected.size||state.selected.size>MAX_SYMBOLS)throw new Error('请选择 1 至 20 只证券。');
     if(!visible()||!activePage())return;
     const started=++epoch;state.starting=true;state.error='';state.pausedReason='';clearTimeout(timer);
@@ -284,9 +311,9 @@
     finally{state.stopping=false;if(activePage()&&visible())draw();}
   }
   async function render(helpers) {
-    ctx=helpers;state.loading=true;draw();
+    ctx=helpers;state.loading=true;const version=configVersion;draw();
     const results=await Promise.allSettled([ctx.api('/api/monitor'),ctx.fetchReviews(),ctx.api('/api/advisor/status')]);
-    if(results[0].status==='fulfilled'){adopt(results[0].value,{initial:true});state.error='';}else state.error=results[0].reason.message||'盯盘状态暂不可用。';
+    if(results[0].status==='fulfilled'){if(version===configVersion&&!state.editing){adopt(results[0].value,{initial:true});state.error='';}}else state.error=results[0].reason.message||'盯盘状态暂不可用。';
     if(results[2].status==='fulfilled')state.advisorStatus=results[2].value;
     if(results[1].status==='rejected')ctx.toast('已有复盘暂时无法读取，仍可按代码选择关注。','error');
     state.loading=false;draw();

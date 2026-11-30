@@ -95,6 +95,28 @@ class MonitorService:
                 self.app.put('settings','watchlist',dict(setting,items=rows))
             return {'item':{'symbol':symbol,'name':quote['name']},'items':rows,'watchlist':rows}
 
+    def remove_watch(self,symbol):
+        symbol=market.normalize_symbol(symbol)
+        with self.lock:
+            if self.running:
+                raise storage.ConflictError('请先停止盯盘，再删除股票')
+            setting=self.app.get('settings','watchlist') or {}
+            rows=setting.get('items',[])
+            remaining=[row for row in rows if row.get('symbol')!=symbol]
+            if len(remaining)!=len(rows):
+                self.app.put('settings','watchlist',dict(setting,items=remaining),setting.get('version',0))
+            symbols=[value for value in self.config['symbols'] if value!=symbol]
+            if symbols!=self.config['symbols']:
+                config=dict(self.config,symbols=symbols)
+                self.app.put('settings','monitor_config',config)
+                self.config=config
+                # A pending result belongs to the old selection, not this list.
+                self.job_session=None;self.latest_report=None
+            self.quotes=[row for row in self.quotes if row.get('symbol')!=symbol]
+            self.events=[row for row in self.events if row.get('symbol')!=symbol]
+            self.pending_events=[row for row in self.pending_events if row.get('symbol')!=symbol]
+            return self.status()
+
     def _checked_quotes(self,quotes,now):
         result=[]
         minute=now.hour*60+now.minute

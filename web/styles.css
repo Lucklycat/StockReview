@@ -12,6 +12,7 @@
 
 /* Monitoring keeps supplier quotes, observed events and model reports distinct. */
 .monitor-config-details>summary{font-size:12px;cursor:pointer;color:#597b4a;list-style-position:inside;line-height:1.9}.monitor-config-details>summary>span{display:block;font-size:10px;color:#90a27f;line-height:1.8;margin-top:5px;overflow-wrap:anywhere}.monitor-config-details[open]>summary{padding-bottom:17px;margin-bottom:17px;border-bottom:1px solid #e7eedf}
+.monitor-stock-select{display:flex;align-items:center;gap:7px;flex:1;min-width:0;cursor:pointer}.monitor-stock-select>span{min-width:0}.monitor-stock-choice:has(input:disabled) .monitor-stock-select{cursor:default}.monitor-stock-choice .monitor-remove{flex-shrink:0;white-space:nowrap;font-size:9px;padding:4px;min-height:26px;color:#a17467}.monitor-stock-choice .monitor-remove:disabled{color:#a6afa0}
 
 /* Daily reading is prominent, but conditions and source evidence stay expandable. */
 .creed-heading>div:first-child{display:flex;gap:7px 12px;align-items:baseline;flex-wrap:wrap}.creed-heading>div:first-child>.eyebrow{display:none}.creed-heading>div:first-child>h2{margin:0}.creed-heading>div:first-child>p{margin:0}.advisor-history .card-head>.btn{flex-shrink:0;white-space:nowrap}
