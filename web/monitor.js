@@ -1,22 +1,25 @@
 'use strict';
 
-// A visible-page polling loop. Quotes and model reports have separate clocks.
+// One document owns polling across views; quotes and model reports keep separate clocks.
 (() => {
   const MIN_POLL = 3000;
   const MAX_POLL = 60000;
   const MAX_SYMBOLS = 20;
   const soundPreference=()=>{try{return sessionStorage.getItem('stockreview.monitor.sound')!=='off';}catch{return true;}};
-  const state={snapshot:null,loading:false,editing:false,error:'',selected:new Set(),derived:new Map(),reviewId:'',autoAdvice:true,sound:soundPreference(),soundError:'',pausedReason:'',localSession:null,active:false,starting:false,stopping:false,inflight:false,initialized:false,seen:new Set(),failures:0,nextPoll:MIN_POLL,renderedReport:null,newEventCount:0,advisorStatus:null};
+  const state={snapshot:null,loading:false,editing:false,error:'',selected:new Set(),derived:new Map(),reviewId:'',autoAdvice:true,sound:soundPreference(),soundError:'',pausedReason:'',localSession:null,active:false,starting:false,startRequestPending:false,stopping:false,inflight:false,initialized:false,seen:new Set(),failures:0,nextPoll:MIN_POLL,renderedReport:null,newEventCount:0,advisorStatus:null};
   let ctx;
   let timer;
   let epoch=0;
   let configVersion=0;
+  let snapshotRevision=0;
+  let pageClosing=false;
+  let refreshOnFinish=false;
   let audioContext;
   const arr=value=>Array.isArray(value)?value:[];
   const text=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
   const activePage=()=>ctx&&ctx.isActive();
   const visible=()=>document.visibilityState!=='hidden';
-  const runnable=()=>state.active&&state.localSession&&activePage()&&visible();
+  const runnable=()=>state.active&&state.localSession&&!pageClosing;
   const time=value=>{if(!value)return '未提供';const d=new Date(value);return Number.isNaN(d.getTime())?String(value):d.toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});};
   const number=(value,digits=2)=>value==null||value===''||!Number.isFinite(Number(value))?'—':Number(value).toLocaleString('zh-CN',{maximumFractionDigits:digits});
   const percent=value=>value==null?'—':`${Number(value)>0?'+':''}${number(value)}%`;
@@ -35,6 +38,7 @@
   function adopt(snapshot,{initial=false}={}) {
     if(!snapshot||typeof snapshot!=='object')return;
     state.snapshot={...state.snapshot,...snapshot};
+    snapshotRevision++;
     if(initial&&!state.initialized){
       const config=snapshot.config||{};
       state.selected=new Set(configuredSymbols(config));
@@ -42,11 +46,11 @@
       state.autoAdvice=config.auto_advice!==false;
       state.initialized=true;
     }
-    if(initial)arr(snapshot.events).forEach(event=>{if(event.id)state.seen.add(event.id);});
+    if(initial&&!state.active)arr(snapshot.events).forEach(event=>{if(event.id)state.seen.add(event.id);});
     const next=Number(snapshot.next_poll_ms);
     state.nextPoll=Number.isFinite(next)?Math.max(MIN_POLL,Math.min(MAX_POLL,next)):MIN_POLL;
   }
-  const configurationLocked=()=>state.loading||state.editing||state.active||state.starting||state.stopping;
+  const configurationLocked=()=>state.loading||state.editing||state.active||state.starting||state.startRequestPending||state.stopping;
   function lockConfiguration(root) {
     if(!root)return;
     const locked=configurationLocked();
@@ -120,22 +124,33 @@
   function statusDetails() {
     const status=state.snapshot?.status;
     if(state.starting)return ['正在建立本页会话','amber'];
-    if(state.stopping)return ['正在停止','amber'];
+    if(state.stopping||state.startRequestPending&&!state.starting)return ['正在停止','amber'];
     if(state.editing)return ['正在更新关注配置','amber'];
     if(!state.active)return [state.pausedReason?'已暂停 · 需手动继续':'本页未开始','insufficient'];
     if(state.error)return ['连接异常 · 退避重试','amber'];
-    const labels={closed:'休市 · 降频检查',market_closed:'休市 · 降频检查',stale:'报价过期',unavailable:'报价不可用',error:'数据异常',degraded:'部分行情异常',partial:'部分行情可用',live:'正在检查报价',running:'正在检查报价',ok:'正在检查报价'};
-    return [labels[status]||'正在检查报价',['closed','market_closed','stale','unavailable','error','degraded','partial'].includes(status)?'amber':'teal'];
+    if(state.snapshot?.polling_delayed)return ['更新延迟 · 等待恢复','amber'];
+    const labels={closed:'休市 · 降频检查',market_closed:'休市 · 降频检查',waiting_for_page:'更新延迟 · 等待恢复',stale:'报价过期',unavailable:'报价不可用',error:'数据异常',degraded:'部分行情异常',partial:'部分行情可用',live:'正在检查报价',running:'正在检查报价',ok:'正在检查报价'};
+    return [labels[status]||'正在检查报价',['closed','market_closed','waiting_for_page','stale','unavailable','error','degraded','partial'].includes(status)?'amber':'teal'];
+  }
+  function paintGlobal() {
+    const host=document.querySelector('#monitor-global-status');if(!host||!ctx)return;
+    const on=state.active||state.starting||state.startRequestPending||state.stopping;host.hidden=!on;
+    if(!on){host.replaceChildren();return;}
+    const {el,button}=ctx;
+    const label=state.stopping?'正在停止盯盘':state.starting?'正在启动盯盘':state.startRequestPending?'正在取消启动':state.error||state.snapshot?.polling_delayed?'盯盘更新延迟':`盯盘中 · ${state.selected.size} 只`;
+    const stop=button('停止',()=>leave('你已停止盯盘；需要时可手动继续。'),'ghost',true);
+    stop.setAttribute('aria-label','停止后台盯盘');stop.disabled=state.stopping||state.startRequestPending&&!state.starting;
+    host.replaceChildren(el('strong',{},label),el('span',{},visible()?'切换页面继续运行':'后台可能降频；返回时刷新'),...(!activePage()?[button('查看盯盘',()=>ctx.navigate('monitor'),'ghost',true)]:[]),stop);
   }
   function runtimeView() {
     const {el,tag,button,note}=ctx;
     const [label,style]=statusDetails();
     const start=button(state.active?'盯盘中':state.pausedReason?'继续盯盘':'开始盯盘',startMonitoring,'primary');start.id='monitor-start';
-    start.disabled=state.loading||state.editing||state.starting||state.stopping||state.active||state.inflight||state.selected.size===0||state.selected.size>MAX_SYMBOLS;
-    const stop=button('停止盯盘',()=>leave('你已停止盯盘；需要时可手动继续。'),'danger');stop.id='monitor-stop';stop.disabled=!state.active&&!state.starting;
+    start.disabled=state.loading||state.editing||state.starting||state.startRequestPending||state.stopping||state.active||state.inflight||state.selected.size===0||state.selected.size>MAX_SYMBOLS;
+    const stop=button('停止盯盘',()=>leave('你已停止盯盘；需要时可手动继续。'),'danger');stop.id='monitor-stop';stop.disabled=!state.active&&!state.starting&&!state.snapshot?.running;
     const sound=button(state.sound?'静音':'开启声音',async()=>{state.sound=!state.sound;setSoundPreference();if(state.sound)await unlockAudio();paintRuntime();},'',true);
     const trial=button('试听提示音',async()=>{await unlockAudio();playSound(true);paintRuntime();},'',true);
-    return el('div',{},el('div',{class:'monitor-runtime-bar'},el('div',{class:'monitor-runtime-meta'},tag(label,style),el('span',{},state.active?`下一批间隔约 ${number(state.nextPoll/1000,0)} 秒`:'约每 3 秒尝试一批报价；供应商不一定每次更新')),el('div',{class:'button-row'},start,stop)),el('div',{class:'monitor-sound-bar'},el('span',{},state.sound?(audioContext?.state==='running'?'关键变化提示音已开启':'提示音将在开始时启用'):'提示音已静音'),sound,trial,el('span',{class:'muted-text'},'离开或隐藏此页面会停止，回来后需手动继续。')),state.pausedReason&&!state.active?note(state.pausedReason,'muted'):null,state.error?note(state.error,'warning'):null,state.soundError?note(state.soundError,'warning'):null,state.snapshot?.warning?note(text(state.snapshot.warning),'warning'):null,!state.active&&state.snapshot?.running&&!state.localSession?note('服务上存在会话，但本页没有自动接续。点击开始会建立本页会话。','muted'):null);
+    return el('div',{},el('div',{class:'monitor-runtime-bar'},el('div',{class:'monitor-runtime-meta'},tag(label,style),el('span',{},state.active?`下一批间隔约 ${number(state.nextPoll/1000,0)} 秒`:'约每 3 秒尝试一批报价；供应商不一定每次更新')),el('div',{class:'button-row'},start,stop)),el('div',{class:'monitor-sound-bar'},el('span',{},state.sound?(audioContext?.state==='running'?'关键变化提示音已开启':'提示音将在开始时启用'):'提示音已静音'),sound,trial,el('span',{class:'muted-text'},'切换页面或窗口继续；后台可能降频，关闭或刷新网页会停止。')),state.pausedReason&&!state.active?note(state.pausedReason,'muted'):null,state.error?note(state.error,'warning'):null,state.soundError?note(state.soundError,'warning'):null,state.snapshot?.warning?note(text(state.snapshot.warning),'warning'):null,!state.active&&state.snapshot?.running&&!state.localSession?note('服务上存在会话，本页没有自动接续；可以结束旧会话，或点击开始建立本页会话。','muted'):null);
   }
   function quoteView() {
     const {el,tag,empty}=ctx;
@@ -145,7 +160,8 @@
     return el('div',{},el('div',{class:'monitor-quote-grid'},quotes.map(quote=>{
       const cached=quote.cached??quote.cache_hit;
       const change=quote.change_pct;
-      const current=state.active&&!state.error;
+      const stamp=Date.parse(quote.market_time);const age=Date.now()-stamp;const fresh=Number.isFinite(stamp)&&age>=-2000&&age<=15000;
+      const current=state.active&&!state.error&&!state.snapshot?.polling_delayed&&fresh;
       const label=quote.status==='live'&&!current?'保留的报价 · 请核对时间':labels[quote.status]||quote.status||'状态未提供';
       return el('article',{class:'monitor-quote','data-symbol':quote.symbol||''},el('div',{class:'monitor-quote-heading'},el('div',{},el('strong',{},quote.name||quote.symbol||'名称未提供'),el('small',{},quote.symbol||'')),tag(label,quote.status==='live'&&current?'teal':'amber')),el('div',{class:'monitor-price-row'},el('strong',{},number(quote.price,3)),el('span',{class:Number(change)>0?'positive':Number(change)<0?'negative':''},percent(change))),el('div',{class:'monitor-quote-times'},el('span',{},'供应商时间'),el('strong',{},time(quote.market_time)),el('span',{},'收到时间'),el('strong',{},time(quote.received_at))),el('div',{class:'monitor-quote-source'},el('span',{},quote.source||'来源未提供'),tag(cached===true?'缓存命中':cached===false?'未命中缓存':'缓存未标注')),quote.error||quote.warning?el('p',{class:'monitor-quote-warning'},text(quote.error||quote.warning)):null);
     })),el('p',{class:'monitor-quote-caption'},`${state.active&&!state.error?'最新一批':'最后保留的'}报价 · 服务检查时间 ${time(state.snapshot?.last_checked_at)}。请求频率不等于供应商更新频率。`));
@@ -183,19 +199,22 @@
     }),arr(report.limitations).length?el('details',{class:'monitor-report-limits'},el('summary',{},'本次数据与判断限制'),el('ul',{},arr(report.limitations).map(item=>el('li',{},text(item))))):null);
   }
   function draw() {
+    paintGlobal();
     if(!activePage())return;
     const {el,main,pageHeading,card,button}=ctx;
     state.renderedReport=null;
     const selectedNames=watchRows().filter(row=>state.selected.has(canonical(row.symbol))).map(row=>row.name||row.symbol);
     const configuration=el('details',{class:'monitor-config-details',open:!state.active},el('summary',{},`本次关注 ${state.selected.size} 只`,el('span',{},selectedNames.join(' · ')||'选择证券与关联复盘')),selectionView());
-    main.replaceChildren(pageHeading('monitor','关注报价变化，结合原计划复核买入、卖出与持有。仅在本页可见且已开始时运行。',[button('刷新状态',refreshState,'',true)]),card('选择本次关注','最多 20 只；运行期间停止后再调整。',configuration),el('section',{id:'monitor-runtime'}),el('div',{class:'monitor-dashboard'},card('行情观察','报价带有供应商时间、接收时间和缓存状态。',el('div',{id:'monitor-quotes'})),card('关键变化','软件观察参数产生的事件，不是已验证的交易规律。',el('div',{id:'monitor-events'}))),card('最新短建议','行情更新和模型判断是两条不同的时间线。',el('div',{},el('div',{id:'monitor-model-status'}),el('div',{id:'monitor-report'}))));
+    main.replaceChildren(pageHeading('monitor','关注报价变化，结合原计划复核买入、卖出与持有。点击开始后跨页面继续；关闭网页或手动停止才结束。',[button('刷新状态',refreshState,'',true)]),card('选择本次关注','最多 20 只；运行期间停止后再调整。',configuration),el('section',{id:'monitor-runtime'}),el('div',{class:'monitor-dashboard'},card('行情观察','报价带有供应商时间、接收时间和缓存状态。',el('div',{id:'monitor-quotes'})),card('关键变化','软件观察参数产生的事件，不是已验证的交易规律。',el('div',{id:'monitor-events'}))),card('最新短建议','行情更新和模型判断是两条不同的时间线。',el('div',{},el('div',{id:'monitor-model-status'}),el('div',{id:'monitor-report'}))));
     paint();
   }
   function paintRuntime() {
+    paintGlobal();
     if(!activePage())return;
     const node=document.querySelector('#monitor-runtime');if(node)node.replaceChildren(runtimeView());
   }
   function paint() {
+    paintGlobal();
     if(!activePage())return;
     paintRuntime();
     const quotes=document.querySelector('#monitor-quotes');if(quotes)quotes.replaceChildren(quoteView());
@@ -208,8 +227,8 @@
   }
   async function refreshState() {
     if(state.editing)return;
-    const version=configVersion;const snapshot=await ctx.api('/api/monitor');
-    if(version!==configVersion||state.editing)return;
+    const version=configVersion;const revision=snapshotRevision;const snapshot=await ctx.api('/api/monitor');
+    if(version!==configVersion||revision!==snapshotRevision||state.editing)return;
     adopt(snapshot,{initial:true});state.error='';draw();
   }
   async function unlockAudio() {
@@ -246,31 +265,37 @@
     if(fresh.some(event=>!['info','debug','low'].includes(event.severity)))playSound();
   }
   async function startMonitoring() {
-    if(state.loading||state.editing||state.active||state.starting||state.stopping||state.inflight)return;
+    if(state.loading||state.editing||state.active||state.starting||state.startRequestPending||state.stopping||state.inflight)return;
     if(!state.selected.size||state.selected.size>MAX_SYMBOLS)throw new Error('请选择 1 至 20 只证券。');
     if(!visible()||!activePage())return;
-    const started=++epoch;state.starting=true;state.error='';state.pausedReason='';clearTimeout(timer);
+    const started=++epoch;state.starting=true;state.startRequestPending=true;state.error='';state.pausedReason='';clearTimeout(timer);
     // AudioContext is created by this explicit click, before any network wait.
     const soundReady=state.sound?unlockAudio():Promise.resolve(false);
     draw();
     try{
       await soundReady;
-      if(started!==epoch||!visible()||!activePage())return;
+      if(started!==epoch||pageClosing)return;
       const result=await ctx.api('/api/monitor/start',{method:'POST',body:{symbols:[...state.selected],review_id:state.reviewId||undefined,auto_advice:state.autoAdvice}});
       if(!result.session_id)throw new Error('服务未返回盯盘会话，请重试。');
-      if(started!==epoch||!visible()||!activePage()){
+      if(started!==epoch||pageClosing){
         await ctx.api('/api/monitor/stop',{method:'POST',body:{session_id:result.session_id},keepalive:true});return;
       }
       adopt(result);state.localSession=result.session_id;state.active=result.running!==false;state.failures=0;state.starting=false;
       arr(result.events).forEach(event=>{if(event.id)state.seen.add(event.id);});
       draw();if(state.active)schedule(state.nextPoll);
     }catch(error){if(started===epoch){state.error=error.message||'无法开始盯盘。';state.active=false;state.localSession=null;}}
-    finally{if(started===epoch){state.starting=false;draw();}}
+    finally{state.startRequestPending=false;if(started===epoch)state.starting=false;draw();}
   }
   function schedule(delay) {
     clearTimeout(timer);if(!runnable())return;
     state.nextPoll=Math.max(MIN_POLL,Math.min(MAX_POLL,Number(delay)||MIN_POLL));
     timer=setTimeout(tick,state.nextPoll);
+  }
+  function requestRefresh() {
+    if(!runnable())return;
+    clearTimeout(timer);
+    if(state.inflight){refreshOnFinish=true;return;}
+    void tick();
   }
   async function tick() {
     if(!runnable()||state.inflight)return;
@@ -294,13 +319,15 @@
       }
     }finally{
       state.inflight=false;
-      if(current===epoch&&runnable())schedule(state.nextPoll);
+      if(current===epoch&&runnable()){
+        if(refreshOnFinish){refreshOnFinish=false;requestRefresh();}else schedule(state.nextPoll);
+      }
       paintRuntime();
     }
   }
-  async function leave(reason='已离开盯盘页面；回来后请手动继续。') {
-    ++epoch;clearTimeout(timer);
-    const session=state.localSession;
+  async function leave(reason='你已停止盯盘；需要时可手动继续。') {
+    ++epoch;clearTimeout(timer);refreshOnFinish=false;
+    const session=state.localSession||(state.snapshot?.running?state.snapshot.session_id:null);
     const wasRunning=state.active||state.starting;
     state.active=false;state.starting=false;state.localSession=null;
     if(wasRunning)state.pausedReason=reason;
@@ -308,20 +335,20 @@
     state.stopping=true;paintRuntime();
     try{const result=await ctx.api('/api/monitor/stop',{method:'POST',body:{session_id:session},keepalive:true});if(result&&typeof result==='object')adopt(result);}
     catch(error){state.error=`本页已停止轮询，但停止会话的通知未确认：${error.message}`;}
-    finally{state.stopping=false;if(activePage()&&visible())draw();}
+    finally{state.stopping=false;paintGlobal();if(activePage()&&visible())draw();}
   }
   async function render(helpers) {
-    ctx=helpers;state.loading=true;const version=configVersion;draw();
+    ctx=helpers;state.loading=true;const version=configVersion;const revision=snapshotRevision;draw();
     const results=await Promise.allSettled([ctx.api('/api/monitor'),ctx.fetchReviews(),ctx.api('/api/advisor/status')]);
-    if(results[0].status==='fulfilled'){if(version===configVersion&&!state.editing){adopt(results[0].value,{initial:true});state.error='';}}else state.error=results[0].reason.message||'盯盘状态暂不可用。';
+    if(results[0].status==='fulfilled'){if(version===configVersion&&revision===snapshotRevision&&!state.editing){adopt(results[0].value,{initial:true});state.error='';}}else state.error=results[0].reason.message||'盯盘状态暂不可用。';
     if(results[2].status==='fulfilled')state.advisorStatus=results[2].value;
     if(results[1].status==='rejected')ctx.toast('已有复盘暂时无法读取，仍可按代码选择关注。','error');
-    state.loading=false;draw();
+    state.loading=false;draw();requestRefresh();
   }
   document.addEventListener('visibilitychange',()=>{
-    if(!visible()){if(state.active||state.starting)void leave('页面已隐藏，盯盘已暂停。回来后请手动继续。');}
-    else if(activePage())draw();
+    if(visible()){draw();requestRefresh();}else paintRuntime();
   });
-  window.addEventListener('pagehide',()=>{if(state.active||state.starting)void leave('页面已关闭或刷新，盯盘已停止。');});
-  window.StockMonitor={render,leave};
+  window.addEventListener('pagehide',()=>{pageClosing=true;if(state.active||state.starting)void leave('页面已关闭或刷新，盯盘已停止。');});
+  window.addEventListener('pageshow',()=>{pageClosing=false;paintRuntime();});
+  window.StockMonitor={render,leave,pageChanged:paintGlobal};
 })();

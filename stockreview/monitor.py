@@ -41,14 +41,15 @@ class MonitorService:
     def status(self,new_event_ids=None):
         with self.lock:
             self._poll_job()
-            if self.running and self.last_tick is not None and self.monotonic()-self.last_tick>90:
-                self.running=False;self.state='paused';self.pending=False
-                self.warning='网页未继续刷新，盯盘已暂停；重新开始后会建立新基线。'
-            return copy.deepcopy({'session_id':self.session_id,'running':self.running,'status':self.state,
+            delayed=bool(self.running and self.last_tick is not None and self.monotonic()-self.last_tick>90)
+            return copy.deepcopy({'session_id':self.session_id,'running':self.running,
+                'status':'waiting_for_page' if delayed else self.state,'polling_delayed':delayed,
                 'config':self.config,'watchlist':(self.app.get('settings','watchlist') or {}).get('items',[]),
-                'quotes':self.quotes,'events':self.events[-60:],'new_event_ids':new_event_ids or [],
+                'quotes':self._checked_quotes(self.quotes,self.clock()),'events':self.events[-60:],'new_event_ids':new_event_ids or [],
                 'advisor_job':self.job,'latest_report':self.latest_report,'last_checked_at':self.last_checked_at,
-                'next_poll_ms':self.next_poll_ms,'warning':self.warning,'pending_reassessment':self.pending,
+                'next_poll_ms':self.next_poll_ms,
+                'warning':'网页刷新已延迟，等待页面恢复；最后报价需核对时间' if delayed else self.warning,
+                'pending_reassessment':self.pending,
                 'model_cooldown_seconds':self.auto_cooldown,
                 'model_available_in_seconds':math.ceil(max(0,self.auto_cooldown-(self.monotonic()-self.last_auto)))})
 
@@ -172,7 +173,15 @@ class MonitorService:
             with self.lock:
                 if session_id!=self.session_id:raise storage.ConflictError('盯盘会话已变化，请刷新页面')
                 if not self.running:return self.status()
-                config=copy.deepcopy(self.config);self.last_tick=self.monotonic()
+                tick_time=self.monotonic()
+                previous_tick=self.last_tick
+                continuity_broken=previous_tick is not None and tick_time-previous_tick>15
+                if continuity_broken:
+                    # Browser suspension breaks continuity without an error response.
+                    # Keep event cooldowns, but reassess only the returning snapshot.
+                    self.pending_events=[];self.detector.update([],self.clock())
+                    self.pending=self.config['auto_advice']
+                config=copy.deepcopy(self.config);self.last_tick=tick_time
             try:
                 result=self.client.fetch_quotes(config['symbols'])
             except Exception:
@@ -181,7 +190,12 @@ class MonitorService:
             with self.lock:
                 if session_id!=self.session_id:raise storage.ConflictError('盯盘会话已变化，请刷新页面')
                 if not self.running:return self.status()
-                self._poll_job();self.last_tick=self.monotonic()
+                tick_time=self.monotonic()
+                if not continuity_broken and previous_tick is not None and tick_time-previous_tick>15:
+                    # A slow provider response can also interrupt observation.
+                    self.pending_events=[];self.detector.update([],now)
+                    self.pending=self.config['auto_advice']
+                self._poll_job();self.last_tick=tick_time
                 self.quotes=self._checked_quotes(result.get('quotes',[]),now)
                 self.last_checked_at=now.isoformat(timespec='seconds')
                 live=[q for q in self.quotes if q.get('status')=='live' and not q.get('error')]

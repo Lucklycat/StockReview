@@ -82,7 +82,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(self.advisor.calls),1)
         self.advisor.complete('job1');self.clock.advance(3);self.monitor.tick(sid)
         self.assertEqual(len(self.advisor.calls),1)
-        # Keep the browser lease alive while the model cooldown passes.
+        # Keep quote observations continuous while the model cooldown passes.
         for _ in range(38):self.clock.advance(3);self.monitor.tick(sid)
         self.assertEqual(len(self.advisor.calls),2)
         self.assertTrue(self.advisor.calls[1][1]['events'])
@@ -135,12 +135,69 @@ class MonitorTests(unittest.TestCase):
         state=self.monitor.tick(sid)
         self.assertEqual(state['status'],'running');self.assertIn('sz000001',state['warning'])
         self.assertEqual(len(self.advisor.calls),1)
-    def test_request_overlap_is_coalesced_and_expired_lease_pauses(self):
+    def test_request_overlap_is_coalesced_and_delayed_page_keeps_session(self):
         sid=self.start();self.monitor.tick_lock.acquire()
         try:self.assertIn('上一批',self.monitor.tick(sid)['warning'])
         finally:self.monitor.tick_lock.release()
         self.assertEqual(self.client.calls,[])
-        self.clock.advance(91);self.assertFalse(self.monitor.status()['running'])
+        self.clock.advance(91);result=self.monitor.status()
+        self.assertTrue(result['running']);self.assertEqual(result['session_id'],sid)
+        self.assertEqual(result['status'],'waiting_for_page');self.assertTrue(result['polling_delayed'])
+        self.assertTrue(result['pending_reassessment']);self.assertEqual(self.monitor.state,'running')
+        self.assertEqual(self.client.calls,[]);self.assertEqual(self.advisor.calls,[])
+    def test_delayed_status_rechecks_quote_without_mutating_fetch_facts_or_fetching(self):
+        sid=self.start();self.monitor.tick(sid)
+        original=copy.deepcopy(self.monitor.quotes)
+        self.clock.advance(91);result=self.monitor.status()
+        self.assertTrue(result['running']);self.assertTrue(result['polling_delayed'])
+        self.assertEqual(result['quotes'][0]['status'],'stale')
+        self.assertEqual(result['warning'],'网页刷新已延迟，等待页面恢复；最后报价需核对时间')
+        self.assertEqual(self.monitor.quotes,original)
+        self.assertEqual(len(self.client.calls),1);self.assertEqual(len(self.advisor.calls),1)
+        self.clock.time=self.clock.time.replace(hour=12)
+        self.assertEqual(self.monitor.status()['quotes'][0]['status'],'closed')
+        self.assertEqual(self.monitor.quotes,original)
+        self.assertEqual(len(self.client.calls),1);self.assertEqual(len(self.advisor.calls),1)
+    def test_delayed_page_returns_on_same_session_without_gap_events_or_stale_model_evidence(self):
+        sid=self.start();self.monitor.tick(sid)
+        self.clock.advance(3);self.client.price=10.7
+        self.assertTrue(self.monitor.tick(sid)['new_event_ids'])
+        self.assertTrue(self.monitor.pending_events)
+        self.advisor.complete('job1');self.clock.advance(121)
+        self.assertEqual(self.monitor.status()['status'],'waiting_for_page')
+        self.assertEqual(len(self.advisor.calls),1)
+        self.client.price=11.5;result=self.monitor.tick(sid)
+        self.assertTrue(result['running']);self.assertEqual(result['session_id'],sid)
+        self.assertFalse(result['polling_delayed']);self.assertEqual(result['status'],'running')
+        self.assertEqual(result['quotes'][0]['status'],'live');self.assertEqual(result['new_event_ids'],[])
+        self.assertEqual(len(self.advisor.calls),2)
+        self.assertEqual(self.advisor.calls[1][1]['events'],[])
+        self.assertEqual(self.advisor.calls[1][1]['quotes'][0]['price'],11.5)
+        # Re-entering the open-distance condition within 180 seconds stays quiet.
+        self.clock.advance(3);self.client.price=10.5;self.monitor.tick(sid)
+        self.clock.advance(3);self.client.price=10.7;result=self.monitor.tick(sid)
+        fresh=[event for event in result['events'] if event['id'] in result['new_event_ids']]
+        self.assertFalse(any(event['kind']=='away_from_open' for event in fresh))
+        self.monitor.stop(sid);before=len(self.client.calls);models=len(self.advisor.calls)
+        self.clock.advance(91);result=self.monitor.tick(sid)
+        self.assertFalse(result['running']);self.assertEqual(result['status'],'stopped')
+        self.assertFalse(result['polling_delayed'])
+        self.assertEqual(len(self.client.calls),before);self.assertEqual(len(self.advisor.calls),models)
+    def test_slow_fetch_discards_pre_gap_events_before_reassessment(self):
+        sid=self.start();self.monitor.tick(sid)
+        self.clock.advance(3);self.client.price=10.7;self.monitor.tick(sid)
+        self.assertTrue(self.monitor.pending_events)
+        self.advisor.complete('job1');self.clock.advance(3)
+        fetch=self.client.fetch_quotes
+        def delayed_fetch(symbols):
+            self.clock.advance(121);self.client.price=11.5
+            return fetch(symbols)
+        self.client.fetch_quotes=delayed_fetch
+        result=self.monitor.tick(sid)
+        self.assertTrue(result['running']);self.assertEqual(result['new_event_ids'],[])
+        self.assertEqual(len(self.advisor.calls),2)
+        self.assertEqual(self.advisor.calls[1][1]['events'],[])
+        self.assertEqual(self.advisor.calls[1][1]['quotes'][0]['price'],11.5)
     def test_watch_add_validates_identity_and_preserves_existing_metadata(self):
         self.app.put('settings','watchlist',{'items':[{'symbol':'sh600000','name':'原名称','sector':'原板块'}]})
         self.assertEqual(self.monitor.add_watch('sh600000')['item']['sector'],'原板块')
