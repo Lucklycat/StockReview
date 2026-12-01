@@ -60,3 +60,6 @@
 `monitor.py` 管网页会话、批量报价、退避及自动分析冷却，`monitor_events.py` 只做可复核的价格观察，`web/monitor.js` 由当前浏览器文档持有会话，跨工作区、标签可见性变化继续轮询与提示音；手动停止或 pagehide 才结束。可见性恢复立即补刷，并合并在途请求；全局状态条允许在其他工作区停止。页面关闭后没有服务端定时行情任务。GET 状态超过90秒未收到 tick 只标记 waiting_for_page / polling_delayed，不撤销运行意图；输出报价按当前时间重验。超过15秒的观察断流（含慢请求）会清除待分析旧事件、重建基线并保留冷却，恢复后仅重新评价当前快照。需要修改观察阈值时，在事件测试中同时核对重复报价、数据断流和恢复，不能只测触发成功。当前阈值是观察参数，不是收益验证结果。
 
 `data/historical-context-packs.json` 可保存核验过的情境摘录，引用必须仍能匹配原文与内容哈希；无可用包时回到通用检索。`settings.advisor_comparison_groups` 保存用户指定的候选组，只有提问命中成员才补入比较，不代表全市场排名。模型、提示或检索策略变化后，重跑固定时点案例并比对主张与原始输入。
+
+
+盘中想法保存在 `settings.monitor_config.ideas`，`POST /api/monitor/ideas` 按 `expected_revision` 与会话校验；停止时可传 `base_symbols` 保留本页勾选。运行中新增不换 session，配置版本变化使旧 tick 和旧模型结果失效。`monitor_snapshot.ideas` 只含所选、当日更新的想法；仅服务端注入，模型将它们视为用户假设并用于历史召回，不改写原复盘。每5分钟的逻辑复核仍受交易时段、报价新鲜度、已有授权、单任务与120秒冷却约束。报告携带 `monitor_config_revision`；前端按版本筛选并按报告ID/判断方向去重通知。增加字段时同时回归服务端并发隔离和 `tests/browser-monitor-ideas.cjs`。

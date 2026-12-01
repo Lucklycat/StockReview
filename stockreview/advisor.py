@@ -227,7 +227,14 @@ class AdvisorService:
                 safe_review[key]=[{k:c.get(k) for k in ('symbol','name','sector')} for c in safe_review.get(key,[]) or []]
             is_creed=request['mode']=='creed'
             build=self.context_builder or (build_creed_context if is_creed else build_advisor_context)
-            selected=build(text,question=request['question'],review=safe_review,as_of=request['as_of'],db_path=self.db_path)
+            context_options={}
+            if 'monitor_snapshot' in request:
+                if is_creed: raise ValueError('每日祖训不能混入盘中盯盘假设')
+                # Only the internal keyword supplied by MonitorService reaches
+                # here. Never append these current hypotheses to yesterday's
+                # journal or the separately bounded user question.
+                context_options['monitor_ideas']=request['monitor_snapshot'].get('ideas',[])
+            selected=build(text,question=request['question'],review=safe_review,as_of=request['as_of'],db_path=self.db_path,**context_options)
             if is_creed and not selected.get('evidence'):
                 raise ValueError('未找到可核验的历史依据，请先导入历史文章；没有编造祖训。')
             entities=selected.get('entities',[])
@@ -290,6 +297,8 @@ class AdvisorService:
                 snapshot['quotes']=[q for q in snapshot.get('quotes',[]) if q.get('symbol') in {e['symbol'] for e in entities}]
                 context['monitor_snapshot']=snapshot
                 context['context_limitations'].append('实时快照和已完成分钟轨迹分别保留时点；价格异动只触发复核，不证明高潮或题材后排。')
+                if snapshot.get('ideas'):
+                    context['context_limitations'].append('monitor_snapshot.ideas 是独立的用户盘中假设，时间见 created_at/updated_at；并非原复盘内容、已执行交易或已验证事实。')
             # Only context-selected source content, not local filesystem locations, leaves the machine.
             for evidence in context['evidence']: evidence.pop('path',None)
             self.app.put('advisor_inputs',job['id'],context)
@@ -310,7 +319,9 @@ class AdvisorService:
                                        'entities':entities,'portfolio':portfolio,'unresolved':context['unresolved'],**source_review},
                         request={k:v for k,v in request.items() if k not in ('journal_text','monitor_snapshot')},model_metadata=metadata,
                         input_id=job['id'])
-            if context.get('monitor_snapshot'):report['monitor_snapshot']=context['monitor_snapshot']
+            if context.get('monitor_snapshot'):
+                report['monitor_snapshot']=context['monitor_snapshot']
+                report['monitor_config_revision']=context['monitor_snapshot'].get('config_revision')
             report['limitations']=list(dict.fromkeys(output.get('limitations',[])+context['context_limitations']+market.get('limitations',[])))
             saved=self.app.put('advisor_reports',report['id'],report)
             self.app.event('advisor_generated',saved['id'],{'input_id':job['id'],'as_of':request['as_of'],'engine':'codex'})

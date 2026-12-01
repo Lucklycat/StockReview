@@ -173,7 +173,7 @@ def _question_names(question):
     return found[:6]
 
 
-def _entities(text, question, review, watchlist, limitations):
+def _entities(text, question, review, watchlist, limitations, monitor_ideas=None):
     entities, unresolved, known = [], [], {}
     symbols = {}
     current = review if isinstance(review, dict) else {}
@@ -215,6 +215,8 @@ def _entities(text, question, review, watchlist, limitations):
     if isinstance(watchlist, list):
         for row in watchlist[:1000]:
             remember(row, "local_watchlist:已确认名称或显式别名")
+    for row in monitor_ideas or []:
+        remember(row, "monitor.ideas:服务端核验身份；用户盘中假设", "intraday_idea")
 
     seen = {e["symbol"] for e in entities}
     for name in sorted(known, key=len, reverse=True):
@@ -264,10 +266,11 @@ def _entities(text, question, review, watchlist, limitations):
                                  "source": origin + ":显式证券代码，名称未另行推断"})
                 seen.add(symbol)
 
-    # The separate question is the only eligible external lookup input. No
-    # journal sentence, source quotation, portfolio detail or prompt is sent.
+    # Only a human's separate question is eligible for external name lookup.
+    # Monitoring uses server-confirmed identities; its fixed question is a
+    # prompt, not a list of unresolved security names.
     lookup_count = 0
-    lookup_question = question
+    lookup_question = question if monitor_ideas is None else ""
     for label in sorted(known, key=len, reverse=True):
         # Protect confirmed multi-character names containing 和/与 from being
         # broken up as conjunctions and sent again as fabricated short names.
@@ -334,6 +337,58 @@ def _ranked_scenarios(text, question):
             if key not in selected:
                 scored.append((1, key, SCENARIOS[key][0]))
     return sorted(scored, key=lambda item: (-item[0], item[1]))
+
+
+def _monitor_ideas(value):
+    """Bound trusted internal inputs; never resolve names from their prose."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 20:
+        raise ValueError("盘中想法必须为最多20项的列表")
+    ideas, seen = [], set()
+    for row in value:
+        if not isinstance(row, dict):
+            raise ValueError("盘中想法格式错误")
+        symbol, logic = row.get("symbol"), row.get("logic")
+        if (not isinstance(symbol, str) or not re.fullmatch(r"(?:sh|sz|bj)\d{6}", symbol, re.ASCII)
+                or not isinstance(logic, str) or not logic.strip() or len(logic) > 1000
+                or symbol in seen):
+            raise ValueError("盘中想法需要唯一已确认代码和1至1000字逻辑")
+        item = {"symbol":symbol, "logic":logic}
+        for key, limit in (("name",100),("created_at",64),("updated_at",64)):
+            content = row.get(key, "")
+            if not isinstance(content, str) or len(content) > limit:
+                raise ValueError("盘中想法的名称或时间格式错误")
+            item[key] = content
+        ideas.append(item)
+        seen.add(symbol)
+    return ideas
+
+
+def _ranked_with_ideas(text, question, ideas):
+    def updated(row):
+        try:
+            value = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
+            return (value.replace(tzinfo=CN_TZ) if value.tzinfo is None else value).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            return float("-inf")
+
+    # Recency orders review attention, not stock quality. Current hypotheses
+    # get retrieval priority over a long prior-evening journal.
+    ranked, seen = [], set()
+    for idea in sorted(ideas, key=updated, reverse=True):
+        matches = _ranked_scenarios("", idea["logic"])
+        if not matches:
+            matches = [(1, key, SCENARIOS[key][0]) for key in ("repriced_entry", "post_rally_chase")]
+        for item in matches:
+            if item[1] not in seen:
+                ranked.append(item)
+                seen.add(item[1])
+    for item in _ranked_scenarios(text, question):
+        if item[1] not in seen:
+            ranked.append(item)
+            seen.add(item[1])
+    return ranked
 
 
 def _snapshot(db, article_id, content_hash):
@@ -555,12 +610,13 @@ def _creed_evidence(db, data_dir, ranked, cutoff, limitations):
     return evidence
 
 
-def _build_context(text, question="", review=None, as_of=None, db_path=None, creed=False):
+def _build_context(text, question="", review=None, as_of=None, db_path=None, creed=False, monitor_ideas=None):
     """Return compact, dated context without altering records or ranking stocks."""
     if not isinstance(text, str) or not isinstance(question, str):
         raise ValueError("复盘与问题必须是文字")
     if len(text) > 150000 or len(question) > 4000:
         raise ValueError("复盘或问题过长")
+    ideas = _monitor_ideas(monitor_ideas)
     cutoff = _cutoff(as_of)
     path = Path(db_path or DB_PATH).resolve()
     limitations = [
@@ -568,18 +624,20 @@ def _build_context(text, question="", review=None, as_of=None, db_path=None, cre
         "仅使用发表日期早于 " + cutoff.isoformat() + " 的原文，保守排除同日文章，避免盘中回放引用收盘后信息。",
     ]
     result = {"entities": [], "unresolved": [], "evidence": [], "limitations": limitations}
+    if ideas:
+        limitations.append("盘中想法单独用于历史召回，属于用户当前待检验的假设，不是昨晚复盘、已执行交易或已满足买点；按更新时间优先复核不代表个股强弱排名。")
     if not path.is_file():
-        entities, unresolved = _entities(text, question, review, [], limitations)
+        entities, unresolved = _entities(text, question, review, [], limitations, ideas if monitor_ideas is not None else None)
         result.update(entities=entities, unresolved=unresolved)
         limitations.append("本地知识库尚不可用，没有生成历史依据。")
         return result
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         watchlist = _local_watchlist(db)
-        entities, unresolved = _entities(text, question, review, watchlist, limitations)
+        entities, unresolved = _entities(text, question, review, watchlist, limitations, ideas if monitor_ideas is not None else None)
         entities = _comparison_entities(db, question, entities, watchlist, limitations)
         result.update(entities=entities, unresolved=unresolved)
-        ranked = _ranked_scenarios(text, question)
+        ranked = _ranked_with_ideas(text, question, ideas) if ideas else _ranked_scenarios(text, question)
         try:
             if creed:
                 evidence = _creed_evidence(db, path.parent, ranked, cutoff, limitations)
@@ -601,9 +659,9 @@ def _build_context(text, question="", review=None, as_of=None, db_path=None, cre
     return result
 
 
-def build_advisor_context(text, question="", review=None, as_of=None, db_path=None):
-    """Return the normal compact context, with at most ten verified passages."""
-    return _build_context(text, question, review, as_of, db_path)
+def build_advisor_context(text, question="", review=None, as_of=None, db_path=None, *, monitor_ideas=None):
+    """Up to ten verified passages; internal intraday logic stays separate."""
+    return _build_context(text, question, review, as_of, db_path, monitor_ideas=monitor_ideas)
 
 
 def build_creed_context(text, question="", review=None, as_of=None, db_path=None):

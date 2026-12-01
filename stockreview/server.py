@@ -205,6 +205,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/monitor/tick' and method=='POST':return self.json(app.monitor.tick(data.get('session_id')))
         if path=='/api/monitor/stop' and method=='POST':return self.json(app.monitor.stop(data.get('session_id')))
         if path=='/api/monitor/watch' and method=='POST':return self.json(app.monitor.add_watch(data.get('symbol')))
+        if path=='/api/monitor/ideas' and method=='POST':return self.json(app.monitor.upsert_idea(data))
         if path=='/api/monitor/watch/remove' and method=='POST':return self.json(app.monitor.remove_watch(data.get('symbol')))
         if path=='/api/creed/latest' and method=='GET':return self.json(app.advisor.latest_creed())
         if path=='/api/advisor/status' and method=='GET':

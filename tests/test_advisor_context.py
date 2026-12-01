@@ -292,6 +292,35 @@ class AdvisorContextTests(unittest.TestCase):
         with storage.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0],0)
 
+    def test_monitor_logic_retrieves_its_own_pair_without_a_journal_or_name_lookup(self):
+        support=self.article("monitor-entry", "原计划低吸时，如果高开改变了预定位置，就需要重新核验入场条件。")
+        boundary=self.article("monitor-boundary", "但是高开不等于全天不能参与，后续回踩与承接仍需要分开观察。")
+        same_day=self.article("monitor-same-day", "低吸与高开的当天收盘总结，上午并不能提前知道。", "2024-02-01")
+        self.packs([self.ref(same_day),dict(self.ref(support),content_hash="bad"),self.ref(support)],
+                   [self.ref(boundary,role="counter")],key="repriced_entry")
+        ideas=[{"symbol":"sz000001","name":"合成标的","logic":"原计划低吸，若高开先检查承接再考虑买入。私有逻辑不可外发到名称查询。",
+                "created_at":"2024-02-01T09:40:00+08:00","updated_at":"2024-02-01T09:40:00+08:00"}]
+        with patch.object(advisor_context.planning,"search_symbols",side_effect=AssertionError("no name lookup")):
+            result=advisor_context.build_advisor_context("",question="",as_of="2024-02-01",db_path=self.path,monitor_ideas=ideas)
+        self.assertEqual([e["article_id"] for e in result["evidence"]],[support["id"],boundary["id"]])
+        self.assertEqual([e["role"] for e in result["evidence"]],["support","counter"])
+        self.assertEqual([(e["symbol"],e["role"]) for e in result["entities"]],[("sz000001","intraday_idea")])
+        self.assertEqual(self.build("",question="")["evidence"],[])
+
+    def test_monitor_latest_logic_has_recall_priority_and_generic_entry_fallback(self):
+        for key in ("repriced_entry","post_rally_chase","retain_relative_strength"):
+            article=self.article(key,"合成情境需要核验实际条件，不能把计划当成已经发生的交易。"+key)
+            path=Path(self.temp.name)/"historical-context-packs.json"
+            value=json.loads(path.read_text()) if path.exists() else {"packs":[]}
+            value["packs"].append({"id":key,"support":[self.ref(article)],"counter_or_boundary":[]})
+            path.write_text(json.dumps(value),encoding="utf-8")
+        older={"symbol":"sz000001","name":"合成甲","logic":"反弹持仓仍然强势，担心切换卖飞。","updated_at":"2024-02-01T09:40:00+08:00"}
+        newer={"symbol":"sz000002","name":"合成乙","logic":"想等图形走好再参与。","updated_at":"2024-02-01T10:40:00+08:00"}
+        result=self.build("反弹持仓卖飞切换强势",question="",monitor_ideas=[older,newer])
+        self.assertEqual(result["evidence"][0]["theme"],"低吸重新定价")
+        self.assertIn("涨后追高",{e["theme"] for e in result["evidence"]})
+        self.assertIn("反弹保留强持仓",{e["theme"] for e in result["evidence"]})
+
 
 if __name__ == "__main__":
     unittest.main()
