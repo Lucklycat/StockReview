@@ -178,6 +178,12 @@ def _entities(text, question, review, watchlist, limitations, monitor_ideas=None
     symbols = {}
     current = review if isinstance(review, dict) else {}
     local_rows = []
+    if "monitor_targets" in current:
+        # Captured reviews have a separate identity pass, including conflict
+        # quarantine. Re-parsing their text here would reintroduce rejected
+        # codes and turn mere labels into inferred holding/candidate facts.
+        text = ""
+        limitations.append("本次复盘的正文证券身份采用独立核对的提及清单；未由标签推断实际持仓、新开事实或仓位。")
 
     def remember(row, source, role=None):
         if not isinstance(row, dict):
@@ -212,6 +218,14 @@ def _entities(text, question, review, watchlist, limitations, monitor_ideas=None
         if isinstance(rows, list):
             for row in rows[:100]:
                 remember(row, "review." + key + ":人工确认身份；快照待核实", role)
+    targets = current.get("monitor_targets", [])
+    if isinstance(targets, list):
+        for row in targets[:100]:
+            # A pasted journal's identity list is not a position or an order.
+            # Discard any submitted trading role and never import sizing here.
+            if isinstance(row, dict) and re.fullmatch(r"(?:sh|sz|bj)\d{6}", str(row.get("symbol", "")), re.ASCII):
+                remember({"symbol":row["symbol"],"name":row.get("name","")},
+                         "review.monitor_targets:原文提及身份；非持仓或开仓事实", "mentioned")
     if isinstance(watchlist, list):
         for row in watchlist[:1000]:
             remember(row, "local_watchlist:已确认名称或显式别名")

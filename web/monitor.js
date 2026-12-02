@@ -16,6 +16,8 @@
   let refreshOnFinish=false;
   let tickFinished=Promise.resolve();
   let audioContext;
+  let requestedReview='';
+  state.reviewInfo=null;
   state.ideaDraft={symbol:'',logic:'',editing:false};
   state.ideaSaving=false;state.ideaError='';state.reportSeen=new Set();state.reportDirection=null;
   const arr=value=>Array.isArray(value)?value:[];
@@ -108,7 +110,7 @@
         state.ideaError=error.message||'保存失败，输入已保留，请重试。';
         if(error.status===409){try{const latest=await ctx.api('/api/monitor');if(operation===epoch&&adopt(latest)!==false){state.ideaDraft.revision=Number(latest.config_revision??0);state.ideaError+=' 已读取最新状态，输入保留；核对下方逻辑后可再次保存。';}}catch{}}
       }
-    }finally{state.ideaSaving=false;configVersion++;draw();}
+    }finally{state.ideaSaving=false;configVersion++;draw();await applyRequestedReview();}
   }
   function lockConfiguration(root) {
     if(!root)return;
@@ -120,7 +122,7 @@
     state.editing=true;configVersion++;
     lockConfiguration(document.querySelector('#monitor-configuration'));paintRuntime();
     try{return await action();}
-    finally{state.editing=false;configVersion++;draw();}
+    finally{state.editing=false;configVersion++;draw();await applyRequestedReview();}
   }
   async function removeWatch(symbol) {
     await editConfiguration(async()=>{
@@ -148,12 +150,16 @@
       remove.setAttribute('aria-label',`删除关注 ${row.name||symbol}`);
       return el('div',{class:'monitor-stock-choice','data-watch-symbol':symbol},el('label',{class:'monitor-stock-select'},check,el('span',{},el('strong',{},row.name||symbol),el('small',{},symbol,row.origin==='review'?' · 复盘记录':row.origin==='saved'?' · 已存配置':''))),remove);
     }));
-    const review=field('关联复盘（可选）',state.reviewId,value=>state.reviewId=value,{type:'select',options:[{value:'',label:'不关联复盘'},...ctx.getReviews().map(item=>({value:item.id,label:ctx.reviewLabel(item)}))]});
+    const review=field('关联复盘（可选）',state.reviewId,async value=>{state.reviewId=value;state.reviewInfo=null;if(value){try{await loadReview();}catch(error){ctx.toast(error.message,'error');}}else draw();},{type:'select',options:[{value:'',label:'不关联复盘'},...ctx.getReviews().map(item=>({value:item.id,label:ctx.reviewLabel(item)}))]});
+    const extraction=state.reviewInfo?.id===state.reviewId?state.reviewInfo.monitor_extraction:null;
     const configuration=el('div',{id:'monitor-configuration'},
       el('div',{class:'monitor-config-top'},review,button('载入持仓与候选',loadReview,'',true)),
+      extraction?.status==='pending'?note('复盘原文已保存，证券仍在整理。稍后可点击“载入持仓与候选”刷新。','muted'):null,
+      extraction?.status==='error'?note('复盘原文已保存，证券整理未完成；可以先按代码添加关注。','warning'):null,
+      arr(extraction?.unresolved).length?note(el('div',{},el('strong',{},'以下名称待确认，尚未自动加入'),el('ul',{},extraction.unresolved.map(item=>el('li',{},text(item))))),'warning'):null,
       el('div',{class:'monitor-selection-heading'},el('strong',{},'本次关注'),el('span',{id:'monitor-selection-count'},`已选 ${state.selected.size} / ${MAX_SYMBOLS}`)),
       rows.length?selection:empty('还没有关注证券','按代码核验添加，或从已有复盘载入持仓与候选。'),
-      rows.some(row=>row.origin==='review')?el('p',{class:'muted-text'},'“复盘记录”的名称来自原记录；开始后以供应商返回的代码与名称核验。'):null,
+      rows.some(row=>row.origin==='review')?el('p',{class:'muted-text'},'已载入复盘中的证券供勾选；提及不代表买入或当前持仓。开始后以供应商报价再次核验。'):null,
       el('div',{class:'monitor-add-row'},field('按代码添加关注','',value=>addCode=value,{placeholder:'六位证券代码，或 sh / sz / bj 前缀'}),button('核验并添加',async()=>{
         const symbol=canonical(addCode);if(!symbol)throw new Error('请填写六位代码，或带 sh / sz / bj 前缀的代码。');
         await editConfiguration(async()=>{
@@ -171,14 +177,26 @@
   }
   async function loadReview() {
     if(!state.reviewId)throw new Error('先选择一份已有复盘。');
+    const id=state.reviewId;
     await editConfiguration(async()=>{
-      const review=await ctx.api(`/api/reviews/${encodeURIComponent(state.reviewId)}`);
-      const rows=[...arr(review.holdings),...arr(review.candidates)].map(row=>({...row,symbol:canonical(row.symbol),origin:'review'})).filter(row=>row.symbol);
+      const review=await ctx.api(`/api/reviews/${encodeURIComponent(id)}`);
+      if(state.reviewId!==id||(requestedReview&&requestedReview!==id))return;
+      const mapped=new Map([...arr(review.monitor_targets),...arr(review.holdings),...arr(review.candidates)].map(row=>({...row,symbol:canonical(row.symbol),origin:'review'})).filter(row=>row.symbol).map(row=>[row.symbol,row]));
+      const rows=[...mapped.values()];state.reviewInfo=review;
       const selected=new Set([...state.selected,...rows.map(row=>row.symbol)]);
-      if(selected.size>MAX_SYMBOLS)throw new Error(`加入后共 ${selected.size} 只，超过 ${MAX_SYMBOLS} 只。请先减少本次选择。`);
-      rows.forEach(row=>state.derived.set(row.symbol,row));state.selected=selected;
-      ctx.toast(rows.length?'已从复盘加入持仓与候选，尚未开始盯盘。':'这份复盘没有可载入的证券代码。');
+      rows.forEach(row=>state.derived.set(row.symbol,row));
+      if(selected.size<=MAX_SYMBOLS)state.selected=selected;
+      ctx.toast(selected.size>MAX_SYMBOLS?`已载入 ${rows.length} 只备选；合计超过20只，请手动勾选本次关注。`:rows.length?'已从复盘载入证券，尚未开始盯盘。':'复盘原文已保存，目前没有可自动载入的明确代码；可查看待确认项或按代码添加。');
     });
+  }
+  async function applyRequestedReview() {
+    if(!requestedReview||!activePage()||pageClosing)return;
+    if(state.active||state.starting||state.startRequestPending||state.stopping||state.snapshot?.running){
+      requestedReview='';ctx.toast('新复盘已保存。当前盯盘会话正在运行或切换，停止后可选择这份复盘载入证券。');return;
+    }
+    if(state.loading||state.editing||state.ideaSaving)return;
+    const id=requestedReview;requestedReview='';state.reviewId=id;state.reviewInfo=null;
+    try{await loadReview();}catch(error){ctx.toast(error.message,'error');}
   }
   function statusDetails() {
     const status=state.snapshot?.status;
@@ -429,11 +447,12 @@
     if(results[2].status==='fulfilled')state.advisorStatus=results[2].value;
     if(results[1].status==='rejected')ctx.toast('已有复盘暂时无法读取，仍可按代码选择关注。','error');
     state.loading=false;draw();requestRefresh();
+    await applyRequestedReview();
   }
   document.addEventListener('visibilitychange',()=>{
     if(visible()){draw();requestRefresh();}else paintRuntime();
   });
   window.addEventListener('pagehide',()=>{pageClosing=true;if(state.active||state.starting||state.ideaSaving)void leave('页面已关闭或刷新，盯盘已停止。');});
   window.addEventListener('pageshow',()=>{pageClosing=false;paintRuntime();});
-  window.StockMonitor={render,leave,pageChanged:paintGlobal};
+  window.StockMonitor={render,leave,pageChanged:paintGlobal,prepareReview:id=>{requestedReview=String(id||'');}};
 })();

@@ -220,11 +220,18 @@ class AdvisorService:
             from .advisor_context import build_advisor_context,build_creed_context
             from .market_context import build_market_context
             cutoff=as_of_time(request['as_of'])
+            if request['mode']=='review' and review:
+                from .review_capture import enrich_capture,is_capture,normalize_text
+                if is_capture(review) and normalize_text(request['journal_text'])==normalize_text(review.get('journal_text','')):
+                    review=enrich_capture(review,self.db_path)
             text=clean_source_text(request['journal_text'],review,cutoff)
             # Never send later helper notes, past model conclusions or outcomes.
             safe_review={k:review.get(k) for k in ('id','date','source_authored_date','holdings','candidates')} if review else {}
             for key in ('holdings','candidates'):
                 safe_review[key]=[{k:c.get(k) for k in ('symbol','name','sector')} for c in safe_review.get(key,[]) or []]
+            if review and 'monitor_targets' in review:
+                safe_review['monitor_targets']=[{k:target.get(k) for k in ('symbol','name','source')}
+                    for target in review.get('monitor_targets',[]) if isinstance(target,dict)]
             is_creed=request['mode']=='creed'
             build=self.context_builder or (build_creed_context if is_creed else build_advisor_context)
             context_options={}
@@ -235,6 +242,11 @@ class AdvisorService:
                 # journal or the separately bounded user question.
                 context_options['monitor_ideas']=request['monitor_snapshot'].get('ideas',[])
             selected=build(text,question=request['question'],review=safe_review,as_of=request['as_of'],db_path=self.db_path,**context_options)
+            if review and 'monitor_targets' in review:
+                extraction=review.get('monitor_extraction') or {}
+                selected['unresolved']=list(dict.fromkeys(selected.get('unresolved',[])+extraction.get('unresolved',[])))
+                if extraction.get('status')=='error':
+                    selected.setdefault('limitations',[]).append('原文已保存，但证券身份补全未完成；只使用已确认身份，没有猜测缺失代码。')
             if is_creed and not selected.get('evidence'):
                 raise ValueError('未找到可核验的历史依据，请先导入历史文章；没有编造祖训。')
             entities=selected.get('entities',[])

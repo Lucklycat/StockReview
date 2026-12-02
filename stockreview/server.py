@@ -306,6 +306,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/market/history':
             return self.json(market.fetch_history(decisions.symbol(query.get('symbol','')),min(1500,max(1,int(query.get('limit',120))))))
         if path=='/api/reviews' and method=='GET': return self.json({'items':app.records('reviews')})
+        if path=='/api/reviews/capture' and method=='POST':
+            from .review_capture import capture_review
+            return self.json(capture_review(data,db_path))
         if path=='/api/reviews' and method=='POST':
             review=decisions.invalidate_changed_conditions(decisions.validate_review(data))
             for key in ('analysis','outcome'): review[key]=None
@@ -318,6 +321,8 @@ class Handler(BaseHTTPRequestHandler):
             if not sub and method=='GET': return self.json(review)
             if not sub and method=='PUT':
                 updated=decisions.invalidate_changed_conditions(decisions.validate_review(dict(review,**data)),review)
+                from .review_capture import refresh_capture_after_edit
+                updated=refresh_capture_after_edit(review,updated,db_path)
                 updated['analysis']=None # Editing the plan invalidates the prior current verdict; audit remains intact.
                 updated['checkpoints']=review.get('checkpoints',[]); updated['outcome']=review.get('outcome')
                 result=app.put('reviews',id,updated,data.get('expected_version',review['version']))

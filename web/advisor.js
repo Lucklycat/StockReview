@@ -16,6 +16,7 @@
   const readSession = (key, fallback) => {try{return JSON.parse(sessionStorage.getItem(key)) || fallback;}catch{return fallback;}};
   const emptyDraft = () => ({mode:'review',review_id:'',journal_text:'',question:'',as_of:'',symbols:'',comparison_symbols:''});
   const state = {draft:{...emptyDraft(),...readSession(KEY,{})},status:null,statusError:'',reports:[],reportsError:'',reviewError:'',consentChecked:false,job:readSession(JOB_KEY,null),jobError:'',lastRequest:null,report:null,fromHistory:false,loadingReport:false};
+  state.savedReview=null;state.captureSaving=false;
   const arr = value => Array.isArray(value)?value:[];
   const str = value => value==null?'':typeof value==='string'?value:typeof value==='number'||typeof value==='boolean'?String(value):JSON.stringify(value);
   const compactText = value => Array.isArray(value)?value.map(str).join('；'):str(value);
@@ -25,7 +26,7 @@
   const engineLabel = () => typeof state.status?.engine==='string'?state.status.engine:state.status?.engine?.name||'本机 Codex';
   const time = value => {if(!value)return '未标注';const d=new Date(value);return Number.isNaN(d.getTime())?str(value):d.toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});};
   const persist = () => {try{sessionStorage.setItem(KEY,JSON.stringify(state.draft));sessionStorage.setItem(JOB_KEY,JSON.stringify(state.job));}catch{ /* Draft persistence must not prevent generating a report. */ }};
-  const update = (key,value) => {state.draft[key]=value;persist();updateInputChange();};
+  const update = (key,value) => {state.draft[key]=value;persist();updateInputChange();updateReviewLink();};
   const symbols = value => [...new Set(str(value).split(/[\s,，、;；]+/).map(v=>v.trim()).filter(Boolean))];
   const localReplayValue = value => {if(!value)return '';const d=new Date(value);if(Number.isNaN(d.getTime()))return '';const parts=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(d);return parts.replace(' ','T');};
 
@@ -72,7 +73,15 @@
   }
   function updateReviewLink() {
     const node=document.querySelector('#advisor-review-link');if(!node)return;
-    node.replaceChildren(...(state.draft.review_id?[ctx.tag('已关联原复盘'),ctx.el('span',{},'编辑这里的文字不会改动原记录。')]:[]));
+    const id=state.draft.review_id;
+    const saved=ctx.getReviews().find(review=>review.id===id)||(state.savedReview?.id===id?state.savedReview:null);
+    if(!id){node.replaceChildren(...(state.draft.mode==='review'?[ctx.el('span',{},'生成建议时先保存复盘原文，之后可直接在自动盯盘中选择。')]:[]));return;}
+    const changed=saved&&state.draft.journal_text.trim()!==String(saved.journal_text||saved.original_plan||'').trim();
+    const count=new Set([...arr(saved?.holdings),...arr(saved?.candidates),...arr(saved?.monitor_targets)].map(item=>item.symbol).filter(Boolean)).size;
+    const unresolved=arr(saved?.monitor_extraction?.unresolved);
+    const status=saved?.monitor_extraction?.status;
+    const details=changed?'当前改稿尚未保存，生成时会另存一份，原记录保留。':`${count} 只证券可在盯盘中载入${unresolved.length?`，${unresolved.length} 项名称待确认`:''}${status==='pending'?'；证券仍在整理':''}。`;
+    node.replaceChildren(ctx.tag(changed?'原复盘已保存':'复盘已保存到本机'),ctx.el('span',{},details),ctx.button('去自动盯盘',()=>{window.StockMonitor?.prepareReview(id);return ctx.navigate('monitor');},'ghost',true));
   }
   function updateTimeMode() {
     const node=document.querySelector('#advisor-time-mode');if(!node)return;
@@ -86,7 +95,7 @@
     const job=state.job||{status:'pending',stage:'preparing'};
     if(job.status==='completed'&&!state.jobError)return null;
     if(job.status==='failed')return el('section',{class:'card advisor-job failed'},el('div',{class:'card-body'},tag('本次生成未完成','red'),el('h3',{},stageText(job)),el('p',{},compactText(job.error)||'没有得到可验证的模型输出。未用本地规则冒充模型建议。'),button('重试本次请求',retryJob,'primary',true)));
-    return el('section',{class:'card advisor-job'},el('div',{class:'card-body'},el('div',{class:'advisor-job-heading'},el('span',{class:'spinner','aria-hidden':'true'}),el('strong',{},starting?'正在提交本次请求':stageText(job))),el('p',{class:'muted-text'},'正在整理行情、精选历史依据并生成判断。结果会保存，过程可能需要几分钟。'),state.jobError?note(el('div',{},state.jobError,el('p',{},'任务可能仍在运行。重试读取进度不会新建任务。')),'warning'):null,button('查看最新进度',()=>pollJob(true),'ghost',true)));
+    return el('section',{class:'card advisor-job'},el('div',{class:'card-body'},el('div',{class:'advisor-job-heading'},el('span',{class:'spinner','aria-hidden':'true'}),el('strong',{},state.captureSaving?'正在保存复盘原文':starting?'正在提交本次请求':stageText(job))),el('p',{class:'muted-text'},'正在整理行情、精选历史依据并生成判断。结果会保存，过程可能需要几分钟。'),state.jobError?note(el('div',{},state.jobError,el('p',{},'任务可能仍在运行。重试读取进度不会新建任务。')),'warning'):null,button('查看最新进度',()=>pollJob(true),'ghost',true)));
   }
   function reportTime(report) {
     const {el,tag}=ctx;
@@ -200,12 +209,24 @@
   }
   async function submit() {
     if(jobActive())return;
-    const payload=requestFromDraft();await ensureConsent();await startJob(payload);
+    const payload=requestFromDraft();await startJob(payload);
   }
   async function startJob(payload) {
-    clearTimeout(timer);starting=true;state.jobError='';state.job=null;state.report=null;state.fromHistory=false;state.lastRequest=payload;draw();
-    try{state.job=await ctx.api('/api/advisor/jobs',{method:'POST',body:payload});if(!state.job?.id)throw new Error('服务未返回任务编号，请重试。');state.job.request=payload;persist();starting=false;await handleJob(state.job);}
-    catch(error){starting=false;state.job={id:null,status:'failed',stage:'failed',error:error.message,request:payload};persist();draw();}
+    payload={...payload};const previousId=payload.review_id||'';
+    clearTimeout(timer);starting=true;state.captureSaving=payload.mode==='review';state.jobError='';state.job=null;state.report=null;state.fromHistory=false;state.lastRequest=payload;draw();
+    try{
+      if(payload.mode==='review'){
+        const captured=await ctx.api('/api/reviews/capture',{method:'POST',body:{journal_text:payload.journal_text,review_id:payload.review_id,as_of:payload.as_of}});
+        if(!captured.review?.id)throw new Error('服务未返回保存的复盘记录，尚未提交模型。');
+        state.savedReview=captured.review;payload.review_id=captured.review.id;state.lastRequest=payload;
+        if(state.draft.mode==='review'&&state.draft.journal_text.trim()===payload.journal_text&&(state.draft.review_id||'')===previousId){state.draft.review_id=payload.review_id;}
+        state.captureSaving=false;persist();
+        try{await ctx.fetchReviews();state.reviewError='';}catch{state.reviewError='复盘已保存，列表暂未刷新；进入盯盘页后可重新读取。';}
+        draw();
+      }
+      await ensureConsent();
+      state.job=await ctx.api('/api/advisor/jobs',{method:'POST',body:payload});if(!state.job?.id)throw new Error('服务未返回任务编号，请重试。');state.job.request=payload;persist();starting=false;await handleJob(state.job);
+    }catch(error){starting=false;const stage=state.captureSaving?'复盘保存未完成':'建议生成未完成';state.captureSaving=false;state.job={id:null,status:'failed',stage,error:error.message,request:payload};persist();draw();}
   }
   async function handleJob(job) {
     state.job={...state.job,...job};persist();
@@ -216,9 +237,9 @@
       else if(result?.id&&!Array.isArray(result.cards))result=await ctx.api(`/api/advisor/reports/${encodeURIComponent(result.id)}`);
       else if(!result&&job.report_id)result=await ctx.api(`/api/advisor/reports/${encodeURIComponent(job.report_id)}`);
       if(!result||typeof result!=='object')throw new Error('任务已完成，但未返回可读取的建议。请刷新已保存的建议。');
-      state.report=result;state.fromHistory=false;state.jobError='';await loadReports();draw();ctx.toast('简短建议已生成并保存。');return;
+      state.report=result;state.fromHistory=false;state.jobError='';await loadReports();if(state.job.request?.mode==='review'){try{await ctx.fetchReviews();}catch{}}draw();ctx.toast('简短建议已生成并保存。');return;
     }
-    if(job.status==='failed'){clearTimeout(timer);draw();return;}
+    if(job.status==='failed'){clearTimeout(timer);if(state.job.request?.mode==='review'){try{await ctx.fetchReviews();}catch{}}draw();return;}
     drawProgress();schedulePoll();
   }
   function schedulePoll() {clearTimeout(timer);if(state.job?.id&&['pending','running','queued'].includes(state.job.status))timer=setTimeout(()=>pollJob(false),POLL_MS);}
