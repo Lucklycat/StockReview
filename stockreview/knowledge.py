@@ -71,6 +71,7 @@ def initialize(db_path=None):
           imported_at TEXT NOT NULL, updated_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS sr_articles_date ON sr_articles(published_at);
         CREATE INDEX IF NOT EXISTS sr_articles_source ON sr_articles(source,active);
+        CREATE INDEX IF NOT EXISTS sr_articles_active_id ON sr_articles(active,id);
         CREATE TABLE IF NOT EXISTS sr_article_revisions (
           article_id TEXT NOT NULL, content_hash TEXT NOT NULL,
           extractor_version TEXT NOT NULL, recorded_at TEXT NOT NULL,
@@ -678,6 +679,23 @@ def search_cases(q="", theme="", limit=20, db_path=None, source="", temporal_rol
     with storage.connect(db_path) as db:
         rows = db.execute("SELECT c.* FROM sr_cases c JOIN sr_articles a ON a.id=c.article_id WHERE " + " AND ".join(clauses) + " ORDER BY c.date DESC,c.id LIMIT ?", params + [limit]).fetchall()
     return {"items": [_case(r) for r in rows]}
+
+
+def summary_stats(db_path=None):
+    """Exact active counts without loading article bodies or metadata.
+
+    Both counts share one SQLite statement snapshot, including while an import
+    is committing. The active/id and article_id indexes cover both subqueries.
+    """
+    with storage.connect(db_path) as db:
+        row = db.execute("""
+            SELECT
+              (SELECT count(*) FROM sr_articles WHERE active=1) AS articles,
+              (SELECT count(*) FROM sr_articles a
+               JOIN sr_cases c ON c.article_id=a.id WHERE a.active=1) AS cases
+        """).fetchone()
+    return {"articles": row["articles"], "cases": row["cases"],
+            "candidate_cases": row["cases"], "summary_only": True}
 
 
 def stats(db_path=None):

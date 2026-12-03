@@ -43,6 +43,7 @@ async function routeApi(route){
   if(name==='/api/articles/synthetic-article')return respond({id:'synthetic-article',title:'合成原文：计划与失效',content_hash:'synthetic-hash',source:'合成验收',body:'原计划需要明确失效条件。',images:[]});
   if(name==='/api/monitor'&&method==='GET')return respond(snapshot);
   if(name==='/api/research/studies')return respond({items:[]});
+  if(name==='/api/library/stats')return respond({articles:0,cases:0,sources:[]});
   if(name==='/api/watchlist'&&method==='GET')return respond({items:snapshot.watchlist,version:watchlistVersion});
   if(name==='/api/watchlist'&&method==='PUT'){
     counts.watchSave++;if(body.expected_version!==watchlistVersion)return respond({error:'合成自选版本冲突，请重新读取后再保存'},409);

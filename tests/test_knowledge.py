@@ -35,6 +35,47 @@ class KnowledgeTests(unittest.TestCase):
         path.write_text(body, encoding="utf-8")
         return path
 
+    def test_summary_counts_empty_and_active_articles_only(self):
+        self.assertEqual(knowledge.summary_stats(self.db), {
+            "articles": 0, "cases": 0, "candidate_cases": 0, "summary_only": True})
+        self.note("2026-03-15.md", "## 明天\n如果量能不能确认，那么先等待，不因为题材消息而开仓。\n观察是否有新的承接信息，再记录是否满足原计划。")
+        self.note("2026-03-16.md", "## 今日操作\n今天按计划执行退出，随后卖飞；执行与结果分别登记。\n需要把交易过程与结果分开，记录执行情况。")
+        knowledge.import_corpus([self.own], self.db)
+        full = knowledge.stats(self.db)
+        summary = knowledge.summary_stats(self.db)
+        self.assertEqual(summary["articles"], 2)
+        self.assertGreater(summary["cases"], 0)
+        self.assertEqual({key: summary[key] for key in ("articles", "cases", "candidate_cases")},
+                         {key: full[key] for key in ("articles", "cases", "candidate_cases")})
+        with storage.connect(self.db) as db:
+            inactive_id = db.execute("SELECT article_id FROM sr_cases LIMIT 1").fetchone()[0]
+            inactive_cases = db.execute("SELECT count(*) FROM sr_cases WHERE article_id=?", (inactive_id,)).fetchone()[0]
+            db.execute("UPDATE sr_articles SET active=0 WHERE id=?", (inactive_id,))
+        self.assertEqual(knowledge.summary_stats(self.db), {
+            "articles": 1, "cases": full["cases"] - inactive_cases,
+            "candidate_cases": full["cases"] - inactive_cases, "summary_only": True})
+        with storage.connect(self.db) as db:
+            # Archived cases remain stored but cannot inflate the active count.
+            self.assertEqual(db.execute("SELECT count(*) FROM sr_cases").fetchone()[0], full["cases"])
+            db.execute("UPDATE sr_articles SET active=1 WHERE id=?", (inactive_id,))
+        self.assertEqual(knowledge.summary_stats(self.db), summary)
+
+    def test_existing_schema_gets_covering_summary_index(self):
+        with storage.connect(self.db) as db:
+            db.execute("DROP INDEX sr_articles_active_id")
+        knowledge.initialize(self.db)
+        knowledge.initialize(self.db)
+        with storage.connect(self.db) as db:
+            columns = [row["name"] for row in db.execute("PRAGMA index_info(sr_articles_active_id)")]
+            article_plan = [row["detail"] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT count(*) FROM sr_articles WHERE active=1")]
+            case_plan = [row["detail"] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT count(*) FROM sr_articles a JOIN sr_cases c ON c.article_id=a.id WHERE a.active=1")]
+        self.assertEqual(columns, ["active", "id"])
+        self.assertTrue(any("COVERING INDEX sr_articles_active_id" in line for line in article_plan), article_plan)
+        self.assertTrue(any("COVERING INDEX sr_articles_active_id" in line for line in case_plan), case_plan)
+        self.assertTrue(any("COVERING INDEX sr_cases_article" in line for line in case_plan), case_plan)
+
     def test_full_import_filters_mirrors_and_unrelated_resources(self):
         doc = self.blog / "2022-08-29_复盘.md"
         doc.write_text("# 心急的复盘\n\n## 今日操作\n今天看到大家上涨，着急追高。\n原计划是等待确认，但是没有执行，所以需要记录下次开仓条件。", encoding="utf-8")

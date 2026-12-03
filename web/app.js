@@ -19,6 +19,11 @@
   const state = {token:'',boot:null,page:'advice',view:0,draft:stored('stockreview.draft',blankReview()),dirty:stored('stockreview.dirty',false),reviews:[],rules:[],quotes:[],quoteErrors:[],libraryTab:'articles',library:{q:'',source:'',year:'',page:1},libraryResult:null,selectedReview:null,checkpointReview:null,outcomeReview:null,checkpointDrafts:{},outcomeDrafts:{},studies:[],study:null,job:null,pollTimer:null,settingsDraft:null,libraryGeneration:0};
   const initialDraft=blankReview();
   state.draft={...initialDraft,...state.draft,market:{...initialDraft.market,...state.draft.market},holdings:asArray(state.draft.holdings),candidates:asArray(state.draft.candidates)};
+  let sessionRefresh=null;
+  let pageClosing=false;
+  let libraryStatsGeneration=0;
+  window.addEventListener('pagehide',()=>{pageClosing=true;});
+  window.addEventListener('pageshow',()=>{pageClosing=false;});
 
   function el(tag, attrs={}, ...children) {
     const node=document.createElement(tag);
@@ -64,14 +69,36 @@
   function changeDraft(key,value) {state.draft[key]=value;state.dirty=true;persistDraft();const panel=$('#analysis-panel');if(state.draft.analysis&&panel&&!panel.querySelector('[data-stale]'))panel.prepend(staleNotice());}
   function staleNotice() {const n=note('当前计划已修改，下方仍是上一次核对结果。请重新保存并核对。','warning');n.dataset.stale='true';return n;}
   function persistDraft() {try{sessionStorage.setItem('stockreview.draft',JSON.stringify(state.draft));sessionStorage.setItem('stockreview.dirty',JSON.stringify(state.dirty));}catch{toast('浏览器草稿空间不足，请保存到本地数据库。','error');}const label=$('#save-state');if(label)label.textContent=state.dirty?'有未保存修改 · 本页草稿已暂存':state.draft.id?'已保存到本机':'新复盘 · 尚未保存';}
-  async function api(path,options={}) {
+  async function requestApi(path,options,token,body) {
     const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),options.timeout||30000);
     try {
-      const response=await fetch(path,{method:options.method||'GET',credentials:'same-origin',keepalive:Boolean(options.keepalive),headers:{'Accept':'application/json',...(options.body?{'Content-Type':'application/json'}:{}),...(state.token?{'X-StockReview-Token':state.token}: {})},body:options.body?JSON.stringify(options.body):undefined,signal:controller.signal});
+      const response=await fetch(path,{method:options.method||'GET',credentials:'same-origin',keepalive:Boolean(options.keepalive),headers:{'Accept':'application/json',...(body!==undefined?{'Content-Type':'application/json'}:{}),...(token?{'X-StockReview-Token':token}: {})},body,signal:controller.signal});
       const type=response.headers.get('content-type')||'';const data=type.includes('json')?await response.json():await response.text();
-      if(!response.ok){const error=new Error(typeof data==='object'?(data.detail||data.error||`请求失败 (${response.status})`):`请求失败 (${response.status})`);error.status=response.status;throw error;}
+      if(!response.ok){const error=new Error(data&&typeof data==='object'?(data.detail||data.error||`请求失败 (${response.status})`):`请求失败 (${response.status})`);error.status=response.status;if(data&&typeof data==='object')error.code=data.code;throw error;}
       return data;
     }catch(error){if(error.name==='AbortError')throw new Error('本地服务响应超时。请检查服务状态后重试。');throw error;}finally{clearTimeout(timeout);}
+  }
+  async function renewSession(expiredToken) {
+    if(state.token&&state.token!==expiredToken)return;
+    if(!sessionRefresh){
+      sessionRefresh=(async()=>{
+        const session=await requestApi('/api/session',{},'',undefined);
+        if(typeof session?.token!=='string'||!session.token.trim())throw new Error('本地服务未返回有效会话凭证，请稍后重试。');
+        state.token=session.token;
+      })();
+    }
+    const pending=sessionRefresh;
+    try{await pending;}finally{if(sessionRefresh===pending)sessionRefresh=null;}
+  }
+  async function api(path,options={}) {
+    const requestOptions={...options};const body=options.body?JSON.stringify(options.body):undefined;const token=state.token;
+    try{return await requestApi(path,requestOptions,token,body);}
+    catch(error){
+      if(error.status!==403||error.code!=='session_expired'||requestOptions.keepalive||pageClosing||path==='/api/session')throw error;
+      await renewSession(token);
+      if(pageClosing)throw error;
+      return requestApi(path,requestOptions,state.token,body);
+    }
   }
   function pageHeading(page,description,actions=[]) {const [title,en]=pages[page];return el('div',{class:'page-heading'},el('div',{},el('div',{class:'eyebrow'},en),el('h1',{},title),el('p',{},description)),actions.length?el('div',{class:'heading-actions'},actions):null);}
   function metric(label,value,description='',mark='') {return el('div',{class:'metric'},el('span',{class:'metric-mark'},mark),el('div',{class:'metric-label'},label),el('div',{class:'metric-value'},value),el('div',{class:'metric-note'},description));}
@@ -266,11 +293,17 @@
     const left=el('div');const right=el('div');left.append(studyCard());right.append(profileCard(),importCard(),watchlistCard(),manualQuoteCard(),exportCard());
     main.replaceChildren(pageHeading('settings','明确风险边界，积累真实样本。把季节性看作待验证的假设，按年度与事件窗口记录。'),el('div',{class:'two-column'},left,right));
     if(state.job)renderJob();
+    void refreshLibraryStats();
+  }
+  async function refreshLibraryStats() {
+    const generation=++libraryStatsGeneration;
+    try{const stats=await api('/api/library/stats');if(generation!==libraryStatsGeneration||state.page!=='settings')return;state.boot.stats=stats;renderJob();}
+    catch{/* Optional coverage statistics must not block forms or replace their drafts. */}
   }
   function profileCard() {const p=state.settingsDraft.profile;return card('个人风险边界','请填写自己的限制。系统不会替你猜仓位与亏损承受能力。',el('div',{},grid(field('最大持仓数量',p.max_positions,v=>p.max_positions=v,{type:'number',min:1,step:'1',hint:'只'}),field('最大总仓位',p.max_exposure_pct,v=>p.max_exposure_pct=v,{type:'number',min:0,max:100,hint:'%'}),field('最大单日亏损',p.max_daily_loss_pct,v=>p.max_daily_loss_pct=v,{type:'number',min:0,max:100,hint:'填正数 %'}),field('看盘条件',p.monitoring||'continuous',v=>p.monitoring=v,{type:'select',options:[{value:'continuous',label:'可持续看盘'},{value:'occasional',label:'只能间歇查看'},{value:'end_of_day',label:'通常只能收盘复盘'}]}),field('观察有效期',p.observation_max_age_minutes,v=>p.observation_max_age_minutes=v,{type:'number',min:1,max:240,step:'1',hint:'分钟 · 过期须重新核验'}),field('偏好周期',p.preferred_horizon||'短线',v=>p.preferred_horizon=v),field('其他约束',p.notes||'',v=>p.notes=v,{type:'textarea',full:true})),el('div',{class:'button-row',style:'margin-top:16px'},button('保存风险边界',async()=>{for(const key of ['max_exposure_pct','max_daily_loss_pct'])if(p[key]!=null&&(p[key]<=0||p[key]>100))throw new Error('百分比限制应大于 0 且不超过 100。');if(p.max_positions!=null&&(!Number.isInteger(p.max_positions)||p.max_positions<1))throw new Error('最大持仓数量应为正整数。');state.boot.profile=await api('/api/settings/profile',{method:'PUT',body:p});state.settingsDraft.profile=clone(state.boot.profile);toast('风险边界已保存。');},'primary'))));}
   function importCard() {const src=state.settingsDraft.sources;const paths=Array.isArray(src)?src.map(s=>typeof s==='string'?s:s.path||s.root||'').filter(Boolean):asArray(src.paths);const draft={paths:paths.join('\n')};return card('本地资料与导入','保留来源与日期，重复导入会检查新增和更新。',el('div',{},field('资料目录',draft.paths,v=>{draft.paths=v;state.settingsDraft.sources=v.split('\n').map(p=>p.trim()).filter(Boolean);},{type:'textarea',rows:4,hint:'每行一个绝对路径',placeholder:'填写已授权读取的本地复盘目录'}),el('div',{class:'button-row',style:'margin-top:14px'},button('保存目录',async()=>{const paths=draft.paths.split('\n').map(p=>p.trim()).filter(Boolean);const saved=await api('/api/settings/sources',{method:'POST',body:{paths}});state.boot.sources=saved.paths||saved.sources||paths;state.settingsDraft.sources=state.boot.sources;toast('资料目录已保存。');}),button('开始导入',async()=>{const paths=draft.paths.split('\n').map(p=>p.trim()).filter(Boolean);state.job=await api('/api/import/start',{method:'POST',body:paths.length?{paths}:{}});renderJob();startPollingJob();toast('导入任务已启动，可继续使用其他页面。');},'primary')),el('div',{id:'import-progress',style:'margin-top:16px'},state.job?null:el('p',{class:'muted-text'},'尚无进行中的导入。首次完整导入可能需要一些时间。'))));}
   function renderJob() {const node=$('#import-progress');if(!node||!state.job)return;const job=state.job;const total=Number(job.total)||0;const processed=Number(job.processed)||0;const labels={pending:'等待导入',queued:'等待导入',running:'正在导入',completed:'导入完成',completed_with_errors:'完成 · 有异常',done:'导入完成',failed:'导入失败',error:'导入异常',cancelled:'已取消'};node.replaceChildren(el('div',{class:'split-line'},tag(labels[job.status]||job.status,['failed','error'].includes(job.status)?'red':['done','completed'].includes(job.status)?'teal':'amber'),el('span',{class:'muted-text'},`${processed} / ${total||'待统计'}`)),el('div',{class:'progress-track'},el('div',{class:'progress-fill',style:`width:${total?Math.min(100,processed/total*100):0}%`})),job.error?note(job.error,'error'):job.message?el('p',{class:'muted-text'},job.message):null,job.errors&&((Array.isArray(job.errors)&&job.errors.length)||typeof job.errors==='number'&&job.errors>0)?note(Array.isArray(job.errors)?`${job.errors.length} 条异常：${job.errors.slice(0,3).map(e=>typeof e==='string'?e:e.error||e.message||JSON.stringify(e)).join('；')}`:`异常 ${job.errors} 条`,'warning'):null,button('刷新导入进度',pollJob,'ghost',true),button('查看完整导入报告',()=>showDrawer('导入报告',el('pre',{class:'detail-json'},JSON.stringify(job,null,2))),'ghost',true),asArray(state.boot?.stats?.sources).length?el('div',{},sectionLabel('来源覆盖'),dataTable(state.boot.stats.sources,[{key:'source',label:'来源'},{key:'count',label:'篇数'},{key:'first_date',label:'最早'},{key:'last_date',label:'最新'}])):null);}
-  async function pollJob() {if(!state.job?.id)return;state.job=await api(`/api/jobs/${encodeURIComponent(state.job.id)}`);renderJob();if(['completed','completed_with_errors','done','failed','error','cancelled'].includes(state.job.status)){clearTimeout(state.pollTimer);state.pollTimer=null;const updated=await api('/api/bootstrap');state.boot.stats=updated.stats;state.rules=asArray(updated.rules?.items||updated.rules);toast(['done','completed'].includes(state.job.status)?'资料导入已完成，可前往经验与原文检索。':'导入任务已结束，请查看进度和异常。',state.job.status==='failed'?'error':'');}else startPollingJob();}
+  async function pollJob() {if(!state.job?.id)return;state.job=await api(`/api/jobs/${encodeURIComponent(state.job.id)}`);renderJob();if(['completed','completed_with_errors','done','failed','error','cancelled'].includes(state.job.status)){clearTimeout(state.pollTimer);state.pollTimer=null;const updated=await api('/api/bootstrap');state.boot.stats=updated.stats;state.rules=asArray(updated.rules?.items||updated.rules);if(state.page==='settings')void refreshLibraryStats();toast(['done','completed'].includes(state.job.status)?'资料导入已完成，可前往经验与原文检索。':'导入任务已结束，请查看进度和异常。',state.job.status==='failed'?'error':'');}else startPollingJob();}
   function startPollingJob() {clearTimeout(state.pollTimer);state.pollTimer=setTimeout(()=>pollJob().catch(error=>{toast(`读取导入进度失败：${error.message}`,'error');}),2500);}
   function watchlistCard() {const items=state.settingsDraft.watchlist;const text=items.map(i=>[i.symbol,i.name,i.sector].join(',')).join('\n');let value=text;let expectedVersion=state.settingsDraft.watchlistVersion;return card('自选观察列表','用于行情面板，不会自动加入交易候选。',el('div',{},field('代码，名称，板块',value,v=>value=v,{type:'textarea',rows:4,hint:'每行一条，用逗号分隔'}),button('保存自选',async()=>{const items=value.split('\n').filter(v=>v.trim()).map(line=>{const [symbol='',name='',sector='']=line.split(/[,，]/).map(v=>v.trim());return{symbol,name,sector};});const saved=await api('/api/watchlist',{method:'PUT',body:{items,expected_version:expectedVersion}});state.boot.watchlist=saved;state.settingsDraft.watchlist=asArray(saved.items);state.settingsDraft.watchlistVersion=saved.version;expectedVersion=saved.version;toast('自选观察列表已保存。');},'',true)));}
   function manualQuoteCard() {const quote={symbol:'',name:'',price:null,prev_close:null,market_time:nowLocal(),note:''};const historyResult=el('div');return card('手动行情与历史记录','仅记录你实际核实的数据，保留价格对应的时间。',el('div',{},grid(field('代码',quote.symbol,v=>quote.symbol=v),field('名称',quote.name,v=>quote.name=v),field('价格',quote.price,v=>quote.price=v,{type:'number',min:0}),field('昨收',quote.prev_close,v=>quote.prev_close=v,{type:'number',min:0,hint:'可空'}),field('行情时间',quote.market_time,v=>quote.market_time=v,{type:'datetime-local',full:true}),field('来源 / 备注',quote.note,v=>quote.note=v,{type:'textarea',full:true,placeholder:'从哪里核实了这个价格？'})),el('div',{class:'button-row',style:'margin-top:14px'},button('保存人工行情',async()=>{if(!quote.symbol.trim()||quote.price==null||!quote.market_time)throw new Error('请填写代码、真实价格与行情时间。');const saved=await api('/api/market/manual',{method:'POST',body:quote});const index=state.quotes.findIndex(q=>q.symbol===saved.symbol);if(index>=0)state.quotes[index]=saved;else state.quotes.push(saved);toast('人工行情已保存并标注来源。');},'primary'),button('读取该股历史行情',async()=>{if(!quote.symbol.trim())throw new Error('请先填写代码。');historyResult.replaceChildren(loading('正在读取历史行情…'));try{const result=await api(`/api/market/history?symbol=${encodeURIComponent(quote.symbol)}&limit=30`,{timeout:45000});historyResult.replaceChildren(el('p',{class:'muted-text'},`${result.source||'来源未知'} · ${result.status||''}`),asArray(result.bars).length?dataTable(result.bars,[{key:'date',label:'日期'},{key:'open',label:'开盘'},{key:'close',label:'收盘'},{key:'high',label:'最高'},{key:'low',label:'最低'}]):note(result.error||'没有可用的历史行情。','warning'));}catch(error){historyResult.replaceChildren(note(error.message,'error'));}})),historyResult));}

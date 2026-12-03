@@ -5,8 +5,11 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
+import queue
 import secrets
+import sys
 import threading
 import traceback
 from urllib.parse import urlparse, parse_qs, unquote
@@ -15,6 +18,51 @@ from . import __version__, storage, decisions
 from .config import WEB_DIR, DEFAULT_SOURCES, DEFAULT_PROFILE
 
 MAX_BODY = 8 * 1024 * 1024
+
+
+class AsyncServerLog:
+    """Bounded diagnostics: a blocked console/pipe cannot block HTTP workers."""
+    def __init__(self,capacity=256,writer=None):
+        if isinstance(capacity,bool) or not isinstance(capacity,int) or capacity<1:
+            raise ValueError('Log queue capacity must be a positive integer')
+        self.queue=queue.Queue(maxsize=capacity)
+        self.closed=threading.Event()
+        self.writer=writer or self._write
+        self.thread=threading.Thread(target=self._run,name='stockreview-http-log',daemon=True)
+        self.thread.start()
+
+    def emit(self,message,error=False):
+        if self.closed.is_set():return False
+        try:self.queue.put_nowait((str(message)[:16384],bool(error)))
+        except queue.Full:return False
+        return True
+
+    @staticmethod
+    def _write(message,error):
+        stream=sys.stderr if error else sys.stdout
+        # Do not acquire TextIO's buffered-write lock: an abandoned PIPE can
+        # otherwise also deadlock/fail interpreter shutdown in a daemon thread.
+        # Unavailable descriptors and sink failures are dropped, never printed.
+        descriptor=stream.fileno()
+        remaining=(message+'\n').encode(stream.encoding or 'utf-8',errors='replace')
+        while remaining:
+            written=os.write(descriptor,remaining)
+            if written<=0:return
+            remaining=remaining[written:]
+
+    def _run(self):
+        while not self.closed.is_set():
+            item=self.queue.get()
+            if item is None or self.closed.is_set():return
+            try:self.writer(*item)
+            except Exception:pass
+
+    def close(self):
+        # No flush/join or descriptor close: the daemon may be blocked inside
+        # the OS writer. Pending diagnostic lines may be discarded on close.
+        self.closed.set()
+        try:self.queue.put_nowait(None)
+        except queue.Full:pass
 
 
 class Application:
@@ -72,7 +120,8 @@ class Application:
                 with self.job_lock:
                     job['status']='failed'; job['error']=str(exc); job['finished_at']=storage.now()
                 self.event('import',job['id'],dict(job))
-                traceback.print_exc()
+                logger=getattr(self,'request_log',None)
+                if logger is not None:logger.emit(traceback.format_exc(),error=True)
         threading.Thread(target=task,daemon=True,name=job['id']).start()
         return dict(job)
 
@@ -130,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self,fmt,*args):
         # No request bodies, keys or private diary content in logs.
-        print('[http] '+fmt%args)
+        self.server.request_log.emit('[http] '+fmt%args)
 
     def send_bytes(self,body,status=200,content_type='application/json; charset=utf-8',filename=None):
         self.send_response(status)
@@ -148,8 +197,8 @@ class Handler(BaseHTTPRequestHandler):
     def json(self,data,status=200,filename=None):
         self.send_bytes(json.dumps(data,ensure_ascii=False,allow_nan=False).encode('utf-8'),status,filename=filename)
 
-    def fail(self,status,error,detail=''):
-        self.json({'error':error,'detail':detail},status)
+    def fail(self,status,error,detail='',code=None):
+        self.json({'error':error,'detail':detail,**({'code':code} if code else {})},status)
 
     def host_allowed(self):
         host=self.headers.get('Host','')
@@ -161,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin not in {f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'}:
             self.fail(403,'不接受跨站写入'); return False
         if not secrets.compare_digest(self.headers.get('X-StockReview-Token',''),self.app.token):
-            self.fail(403,'本地会话已更新，请刷新页面'); return False
+            self.fail(403,'本地会话已更新，请刷新页面',code='session_expired'); return False
         return True
 
     def read_json(self):
@@ -183,8 +232,9 @@ class Handler(BaseHTTPRequestHandler):
         from . import knowledge, market, research
         app=self.app; db_path=app.db_path
         if path=='/api/health': return self.json({'status':'ok','application':'StockReview','version':__version__})
+        if path=='/api/session' and method=='GET': return self.json({'token':app.token})
         if path=='/api/bootstrap':
-            stats=knowledge.stats(db_path)
+            stats=knowledge.summary_stats(db_path)
             profile=app.get('settings','profile')
             reviews=app.records('reviews')
             latest=app.latest_job()
@@ -225,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/symbols' and method=='GET':
             from . import planning
             return self.json(planning.search_symbols(query.get('q','')))
+        if path=='/api/library/stats' and method=='GET': return self.json(knowledge.stats(db_path))
         if path=='/api/library':
             return self.json(knowledge.search_articles(q=query.get('q',''),source=query.get('source',''),year=query.get('year',''),page=max(1,int(query.get('page',1))),limit=min(100,max(1,int(query.get('limit',20)))),db_path=db_path))
         if path.startswith('/api/articles/'):
@@ -446,7 +497,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,KeyError,IndexError) as exc: self.fail(400,'请检查输入',str(exc))
         except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): pass
         except Exception as exc:
-            traceback.print_exc()
+            self.server.request_log.emit(traceback.format_exc(),error=True)
             self.fail(500,'操作未完成','本地服务发生错误。请查看控制台并重试；原始文章未被修改。')
 
     def do_GET(self): self.dispatch('GET')
@@ -457,12 +508,30 @@ class Handler(BaseHTTPRequestHandler):
 
 class LocalServer(ThreadingHTTPServer):
     allow_reuse_address=False
+    request_queue_size=64
+
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.request_log=AsyncServerLog()
+
+    def handle_error(self,request,client_address):
+        # socketserver's default implementation synchronously prints stderr,
+        # including errors raised before Handler.dispatch can catch them.
+        self.request_log.emit(traceback.format_exc(),error=True)
+
+    def server_close(self):
+        # TCPServer also calls this while __init__ is failing to bind, before
+        # the log worker has been created.
+        logger=getattr(self,'request_log',None)
+        if logger is not None:logger.close()
+        super().server_close()
 
 
 def make_server(port=8775,db_path=None):
     server=LocalServer(('127.0.0.1',port),Handler)
     server.daemon_threads=True
     server.app=Application(db_path)
+    server.app.request_log=server.request_log
     return server
 
 
